@@ -29,7 +29,7 @@
 | 설정 | YAML 파일 + 환경변수 덮어쓰기 |
 | 테스트·린트 | `go test` (테이블 기반 테스트), golangci-lint, `go vet` |
 | 빌드 | Makefile, 정적 파일은 `embed` 로 바이너리에 포함 |
-| 저장소 | **미확정**. 0단계에서 `docs/decisions/001-storage.md` 로 결정 |
+| 저장소 | bbolt + 자체 시계열 계층 (`docs/decisions/001-storage.md`) |
 
 저장소 조건: DuckDB·SQLite·PostgreSQL 제외 / 단일 바이너리 배포를 해치지 않을 것(임베디드 또는 Go 단일 바이너리) / 시계열 쿼리·보존 기간·다운샘플링을 지원하거나 구현하기 쉬울 것 / 라이선스 적합성.
 
