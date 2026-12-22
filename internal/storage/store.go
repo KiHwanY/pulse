@@ -1,0 +1,93 @@
+// Package storage는 시계열 저장소 인터페이스와 bbolt 구현을 담는다.
+package storage
+
+import (
+	"context"
+	"errors"
+	"time"
+)
+
+var (
+	// ErrSeriesNotFound는 저장된 적 없는 시계열을 조회했을 때 반환한다.
+	ErrSeriesNotFound = errors.New("series not found")
+	// ErrLocked는 다른 프로세스가 데이터베이스를 쓰고 있을 때 반환한다.
+	ErrLocked = errors.New("database is in use by another process")
+	// ErrUnsupportedFormat은 이 버전이 모르는 형식의 파일일 때 반환한다.
+	ErrUnsupportedFormat = errors.New("unsupported database format")
+	// ErrInvalidBatch는 저장할 수 없는 시각이나 이름이 담긴 배치에 반환한다.
+	ErrInvalidBatch = errors.New("invalid batch")
+
+	errCorrupt = errors.New("corrupt database value")
+)
+
+// SeriesKey는 시계열 하나를 가리킨다.
+type SeriesKey struct{ Host, Metric, Label string }
+
+// Sample은 한 시계열의 값 하나다.
+type Sample struct {
+	Metric, Label string
+	Value         float64
+}
+
+// Batch는 한 호스트의 한 수집 주기다. At은 초 단위로 저장된다.
+type Batch struct {
+	Host    string
+	At      time.Time
+	Samples []Sample
+}
+
+// AppendResult는 저장 결과다.
+type AppendResult struct {
+	Dropped int // 시계열 상한을 넘거나 NaN·무한대라서 버린 샘플 수
+}
+
+// Query는 시계열 하나의 [From, To) 구간 조회다.
+type Query struct {
+	Key      SeriesKey
+	From, To time.Time
+	Step     time.Duration // 0이면 원본, 아니면 1초 이상의 정수 초
+}
+
+// Point는 집계 구간 하나다.
+type Point struct {
+	At            time.Time // 구간 시작, UTC
+	Avg, Min, Max float64
+	Count         int
+}
+
+// MaintainRequest는 정리 작업의 기준이다.
+type MaintainRequest struct {
+	Now       time.Time
+	Retention time.Duration // 0이면 삭제하지 않는다
+}
+
+// Stats는 저장소의 크기 정보다.
+type Stats struct {
+	FileBytes int64
+	FreeBytes int64 // 파일 안의 재사용 가능 공간
+	Series    int
+}
+
+// Store는 시계열 저장소다. 모든 메서드는 동시에 불러도 된다.
+type Store interface {
+	// Append는 배치 전부를 트랜잭션 하나로 저장한다. 같은 호스트의 같은 초는
+	// 나중 배치가 덮어쓴다.
+	Append(ctx context.Context, batches []Batch) (AppendResult, error)
+	// Range는 데이터가 있는 구간만 시각순으로 반환한다. 없는 시계열이면
+	// ErrSeriesNotFound를 반환한다.
+	Range(ctx context.Context, q Query) ([]Point, error)
+	// Series는 호스트의 시계열을 이름순으로 반환한다. host가 비어 있으면 전부다.
+	Series(ctx context.Context, host string) ([]SeriesKey, error)
+	// Maintain은 블록 정리나 삭제를 최대 1개 하고, 남은 일이 있으면 true를
+	// 반환한다.
+	Maintain(ctx context.Context, r MaintainRequest) (more bool, err error)
+	Stats(ctx context.Context) (Stats, error)
+	Close() error
+}
+
+// ValidTime은 저장할 수 있는 시각인지 알려준다. 2020년 이전은 시계가 아직
+// 맞지 않은 것으로 본다.
+func ValidTime(t time.Time) bool {
+	const year2020 = 1577836800
+	return t.Unix() >= year2020
+}

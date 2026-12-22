@@ -1,0 +1,405 @@
+package storage
+
+import (
+	"bytes"
+	"cmp"
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"maps"
+	"math"
+	"os"
+	"path/filepath"
+	"slices"
+	"sync"
+	"time"
+	"unicode/utf8"
+
+	"go.etcd.io/bbolt"
+	bolterrors "go.etcd.io/bbolt/errors"
+)
+
+const (
+	lockTimeout = time.Second
+	maxSeries   = 4096
+)
+
+// Bolt는 파일 하나에 저장하는 Store 구현이다.
+type Bolt struct {
+	db *bbolt.DB
+
+	writeMu sync.Mutex // Append를 한 번에 하나로 제한하고 stale을 보호한다
+	stale   bool       // 커밋 결과가 불확실해 이름표를 다시 읽어야 한다
+
+	mu    sync.RWMutex // names를 보호한다
+	names nameTable
+}
+
+var _ Store = (*Bolt)(nil)
+
+// nameTable은 이름에서 ID를 찾는 표다. 커밋된 내용만 담는다.
+type nameTable struct {
+	hosts  map[string]uint32
+	series map[SeriesKey]uint32
+}
+
+// OpenBolt는 데이터베이스를 연다. 파일과 상위 폴더가 없으면 만든다. 에러에는
+// 경로를 담지 않는다.
+func OpenBolt(path string) (*Bolt, error) {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil { //nolint:gosec // 운영자가 직접 지정한 저장 경로다
+		return nil, fmt.Errorf("create folder: %w", withoutPath(err))
+	}
+	db, err := bbolt.Open(path, 0o600, &bbolt.Options{Timeout: lockTimeout})
+	if err != nil {
+		if errors.Is(err, bolterrors.ErrTimeout) {
+			return nil, ErrLocked
+		}
+		return nil, fmt.Errorf("open database: %w", withoutPath(err))
+	}
+	b := &Bolt{db: db}
+	if err := b.initialize(); err != nil {
+		return nil, errors.Join(err, withoutPath(db.Close()))
+	}
+	return b, nil
+}
+
+// withoutPath는 파일 에러에서 원인만 남긴다.
+func withoutPath(err error) error {
+	var pathErr *fs.PathError
+	if errors.As(err, &pathErr) {
+		return pathErr.Err
+	}
+	return err
+}
+
+// initialize는 새 파일이면 형식을 만들고, 기존 파일이면 버전을 확인한 뒤
+// 이름표를 읽는다.
+func (b *Bolt) initialize() error {
+	empty := false
+	err := b.db.View(func(tx *bbolt.Tx) error {
+		name, _ := tx.Cursor().First()
+		empty = name == nil
+		if empty {
+			return nil
+		}
+		return checkFormat(tx)
+	})
+	if err != nil {
+		return err
+	}
+	if empty {
+		if err := b.db.Update(createFormat); err != nil {
+			return fmt.Errorf("create database format: %w", err)
+		}
+	}
+	return b.reloadNames()
+}
+
+func createFormat(tx *bbolt.Tx) error {
+	for _, name := range []string{bucketMeta, bucketHost, bucketSeries, bucketRecent, bucketChunk} {
+		if _, err := tx.CreateBucket([]byte(name)); err != nil {
+			return fmt.Errorf("create bucket %s: %w", name, err)
+		}
+	}
+	return tx.Bucket([]byte(bucketMeta)).Put([]byte(keyVersion), idBytes(formatVersion))
+}
+
+func checkFormat(tx *bbolt.Tx) error {
+	for _, name := range []string{bucketMeta, bucketHost, bucketSeries, bucketRecent, bucketChunk} {
+		if tx.Bucket([]byte(name)) == nil {
+			return ErrUnsupportedFormat
+		}
+	}
+	version := tx.Bucket([]byte(bucketMeta)).Get([]byte(keyVersion))
+	if len(version) != 4 || binary.BigEndian.Uint32(version) != formatVersion {
+		return ErrUnsupportedFormat
+	}
+	return nil
+}
+
+func (b *Bolt) reloadNames() error {
+	names := nameTable{hosts: map[string]uint32{}, series: map[SeriesKey]uint32{}}
+	err := b.db.View(func(tx *bbolt.Tx) error {
+		hostNames := map[uint32]string{}
+		err := tx.Bucket([]byte(bucketHost)).ForEach(func(k, v []byte) error {
+			id, err := parseID(k)
+			if err != nil {
+				return err
+			}
+			hostNames[id] = string(v)
+			names.hosts[string(v)] = id
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+		return tx.Bucket([]byte(bucketSeries)).ForEach(func(k, v []byte) error {
+			id, err := parseID(k)
+			if err != nil {
+				return err
+			}
+			var rec seriesRecord
+			if err := json.Unmarshal(v, &rec); err != nil {
+				return fmt.Errorf("%w: series %d: %w", errCorrupt, id, err)
+			}
+			host, ok := hostNames[rec.HostID]
+			if !ok {
+				return fmt.Errorf("%w: series %d refers to unknown host", errCorrupt, id)
+			}
+			names.series[SeriesKey{host, rec.Metric, rec.Label}] = id
+			return nil
+		})
+	})
+	if err != nil {
+		return fmt.Errorf("read series names: %w", err)
+	}
+	b.mu.Lock()
+	b.names = names
+	b.mu.Unlock()
+	return nil
+}
+
+func validBatch(b Batch) bool {
+	return b.Host != "" && utf8.ValidString(b.Host) && ValidTime(b.At)
+}
+
+// Append는 Store를 구현한다.
+func (b *Bolt) Append(ctx context.Context, batches []Batch) (AppendResult, error) {
+	if err := ctx.Err(); err != nil {
+		return AppendResult{}, err
+	}
+	for _, batch := range batches {
+		if !validBatch(batch) {
+			return AppendResult{}, ErrInvalidBatch
+		}
+	}
+
+	b.writeMu.Lock()
+	defer b.writeMu.Unlock()
+	if b.stale {
+		if err := b.reloadNames(); err != nil {
+			return AppendResult{}, err
+		}
+		b.stale = false
+	}
+
+	var a *appender
+	err := b.db.Update(func(tx *bbolt.Tx) error {
+		a = b.newAppender(tx)
+		for _, batch := range batches {
+			if err := a.add(batch); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		// 메타 페이지 동기화가 실패하면 커밋됐는지 알 수 없다. 다음 저장 전에
+		// 파일을 기준으로 이름표를 다시 읽는다.
+		b.stale = true
+		return AppendResult{}, fmt.Errorf("append batches: %w", err)
+	}
+
+	b.mu.Lock()
+	maps.Copy(b.names.hosts, a.newHosts)
+	maps.Copy(b.names.series, a.newSeries)
+	b.mu.Unlock()
+	return AppendResult{Dropped: a.dropped}, nil
+}
+
+// appender는 트랜잭션 하나 동안의 저장 상태다. 새 ID는 커밋이 성공한 뒤에만
+// 이름표에 반영한다. writeMu를 잡고 있어 names는 잠금 없이 읽는다.
+type appender struct {
+	names                 nameTable
+	hosts, series, recent *bbolt.Bucket
+	newHosts              map[string]uint32
+	newSeries             map[SeriesKey]uint32
+	dropped               int
+}
+
+func (b *Bolt) newAppender(tx *bbolt.Tx) *appender {
+	a := &appender{
+		names:     b.names,
+		hosts:     tx.Bucket([]byte(bucketHost)),
+		series:    tx.Bucket([]byte(bucketSeries)),
+		recent:    tx.Bucket([]byte(bucketRecent)),
+		newHosts:  map[string]uint32{},
+		newSeries: map[SeriesKey]uint32{},
+	}
+	// 키가 늘어나는 순서로만 들어오므로 페이지를 꽉 채운다.
+	a.recent.FillPercent = 1.0
+	return a
+}
+
+func (a *appender) add(batch Batch) error {
+	values := make(map[uint32]float64, len(batch.Samples))
+	for _, s := range batch.Samples {
+		// UTF-8이 아닌 이름은 JSON으로 저장하면 바뀌어 다시 찾을 수 없다.
+		if math.IsNaN(s.Value) || math.IsInf(s.Value, 0) || !utf8.ValidString(s.Metric) || !utf8.ValidString(s.Label) {
+			a.dropped++
+			continue
+		}
+		id, ok, err := a.seriesID(SeriesKey{batch.Host, s.Metric, s.Label})
+		if err != nil {
+			return err
+		}
+		if !ok {
+			a.dropped++
+			continue
+		}
+		values[id] = s.Value
+	}
+	if len(values) == 0 {
+		return nil
+	}
+
+	entries := make([]entry, 0, len(values))
+	for id, value := range values {
+		entries = append(entries, entry{id, value})
+	}
+	slices.SortFunc(entries, func(x, y entry) int { return cmp.Compare(x.series, y.series) })
+
+	hostID, err := a.hostID(batch.Host)
+	if err != nil {
+		return err
+	}
+	if err := a.recent.Put(timeKey(batch.At.Unix(), hostID), encodeRecent(entries)); err != nil {
+		return fmt.Errorf("put recent batch: %w", err)
+	}
+	return nil
+}
+
+func (a *appender) hostID(name string) (uint32, error) {
+	if id, ok := a.names.hosts[name]; ok {
+		return id, nil
+	}
+	if id, ok := a.newHosts[name]; ok {
+		return id, nil
+	}
+	id, err := nextID(a.hosts)
+	if err != nil {
+		return 0, err
+	}
+	if err := a.hosts.Put(idBytes(id), []byte(name)); err != nil {
+		return 0, fmt.Errorf("put host: %w", err)
+	}
+	a.newHosts[name] = id
+	return id, nil
+}
+
+// seriesID의 ok는 시계열 상한 때문에 새로 만들 수 없으면 false다.
+func (a *appender) seriesID(key SeriesKey) (id uint32, ok bool, err error) {
+	if id, ok := a.names.series[key]; ok {
+		return id, true, nil
+	}
+	if id, ok := a.newSeries[key]; ok {
+		return id, true, nil
+	}
+	if len(a.names.series)+len(a.newSeries) >= maxSeries {
+		return 0, false, nil
+	}
+	hostID, err := a.hostID(key.Host)
+	if err != nil {
+		return 0, false, err
+	}
+	id, err = nextID(a.series)
+	if err != nil {
+		return 0, false, err
+	}
+	record, err := json.Marshal(seriesRecord{HostID: hostID, Metric: key.Metric, Label: key.Label})
+	if err != nil {
+		return 0, false, fmt.Errorf("encode series: %w", err)
+	}
+	if err := a.series.Put(idBytes(id), record); err != nil {
+		return 0, false, fmt.Errorf("put series: %w", err)
+	}
+	a.newSeries[key] = id
+	return id, true, nil
+}
+
+func nextID(bucket *bbolt.Bucket) (uint32, error) {
+	seq, err := bucket.NextSequence()
+	if err != nil {
+		return 0, fmt.Errorf("allocate id: %w", err)
+	}
+	if seq > math.MaxUint32 {
+		return 0, errors.New("allocate id: ids are exhausted")
+	}
+	return uint32(seq), nil
+}
+
+// Series는 Store를 구현한다.
+func (b *Bolt) Series(ctx context.Context, host string) ([]SeriesKey, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	b.mu.RLock()
+	keys := make([]SeriesKey, 0, len(b.names.series))
+	for key := range b.names.series {
+		if host == "" || key.Host == host {
+			keys = append(keys, key)
+		}
+	}
+	b.mu.RUnlock()
+
+	slices.SortFunc(keys, func(x, y SeriesKey) int {
+		return cmp.Or(cmp.Compare(x.Host, y.Host), cmp.Compare(x.Metric, y.Metric), cmp.Compare(x.Label, y.Label))
+	})
+	return keys, nil
+}
+
+// lookup은 시계열과 호스트의 ID를 찾는다.
+func (b *Bolt) lookup(key SeriesKey) (series, host uint32, ok bool) {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	series, ok = b.names.series[key]
+	return series, b.names.hosts[key.Host], ok
+}
+
+// Stats는 Store를 구현한다.
+func (b *Bolt) Stats(ctx context.Context) (Stats, error) {
+	if err := ctx.Err(); err != nil {
+		return Stats{}, err
+	}
+	info, err := os.Stat(b.db.Path())
+	if err != nil {
+		return Stats{}, fmt.Errorf("stat database: %w", withoutPath(err))
+	}
+	dbStats := b.db.Stats()
+	b.mu.RLock()
+	series := len(b.names.series)
+	b.mu.RUnlock()
+	return Stats{
+		FileBytes: info.Size(),
+		FreeBytes: int64(dbStats.FreePageN+dbStats.PendingPageN) * int64(b.db.Info().PageSize),
+		Series:    series,
+	}, nil
+}
+
+// Close는 진행 중인 트랜잭션이 끝나기를 기다린 뒤 파일을 닫는다.
+func (b *Bolt) Close() error {
+	if err := b.db.Close(); err != nil {
+		return fmt.Errorf("close database: %w", withoutPath(err))
+	}
+	return nil
+}
+
+// scanTimes는 [from, to) 시각의 키를 순서대로 돌며 fn을 부른다. k와 v는 fn
+// 안에서만 유효하다.
+func scanTimes(bucket *bbolt.Bucket, from, to int64, fn func(sec int64, id uint32, k, v []byte) error) error {
+	cursor := bucket.Cursor()
+	end := timeKey(to, 0)
+	for k, v := cursor.Seek(timeKey(from, 0)); k != nil && bytes.Compare(k, end) < 0; k, v = cursor.Next() {
+		sec, id, err := parseTimeKey(k)
+		if err != nil {
+			return err
+		}
+		if err := fn(sec, id, k, v); err != nil {
+			return err
+		}
+	}
+	return nil
+}

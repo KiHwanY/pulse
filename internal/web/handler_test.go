@@ -7,7 +7,6 @@ import (
 	"regexp"
 	"strings"
 	"testing"
-	"testing/fstest"
 	"time"
 
 	assets "github.com/KiHwanY/pulse/web"
@@ -24,13 +23,19 @@ func testDeps(t *testing.T) Deps {
 		Static:   static,
 		Location: time.FixedZone("KST", 9*60*60),
 		Now:      time.Now,
+		Store:    &fakeStore{},
+		Status:   func() StatusData { return StatusData{} },
+		Host:     "web-1",
+		Interval: 10 * time.Second,
 	}
 }
 
 func serveRequest(t *testing.T, h http.Handler, method, path string) (*httptest.ResponseRecorder, string) {
 	t.Helper()
 	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), method, path, nil))
+	req := httptest.NewRequestWithContext(t.Context(), method, path, nil)
+	req.Host = "localhost:8080" // 기본값 example.com은 Host 검증에 걸린다
+	h.ServeHTTP(rec, req)
 	return rec, rec.Body.String()
 }
 
@@ -122,12 +127,16 @@ func TestIndexLoadsNothingExternal(t *testing.T) {
 }
 
 func TestNewHandlerRequiresAllDependencies(t *testing.T) {
-	full := Deps{Logger: slog.New(slog.DiscardHandler), Static: fstest.MapFS{}, Location: time.UTC, Now: time.Now}
+	full := testDeps(t)
 	tests := map[string]func(*Deps){
 		"logger":   func(d *Deps) { d.Logger = nil },
 		"static":   func(d *Deps) { d.Static = nil },
 		"location": func(d *Deps) { d.Location = nil },
 		"now":      func(d *Deps) { d.Now = nil },
+		"store":    func(d *Deps) { d.Store = nil },
+		"status":   func(d *Deps) { d.Status = nil },
+		"host":     func(d *Deps) { d.Host = "" },
+		"interval": func(d *Deps) { d.Interval = 0 },
 	}
 	for name, remove := range tests {
 		t.Run(name, func(t *testing.T) {

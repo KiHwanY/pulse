@@ -8,3 +8,9 @@ log:
   format: text # text, json
 display:
   timezone: Asia/Seoul
+collector:
+  interval: 10s # 5s, 6s, 10s, 12s, 15s, 20s, 30s, 60s
+  host: "" # 비우면 운영체제의 호스트 이름. 바꾸면 새 시계열이 된다
+storage:
+  path: data/pulse.db # 상대 경로는 실행 폴더 기준
+  retention: 168h # 24h ~ 336h. 지난 데이터는 삭제되며 복구할 수 없다

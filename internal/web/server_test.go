@@ -109,7 +109,7 @@ func TestServeFinishesInFlightRequest(t *testing.T) {
 	if err := f.waitDone(t); err != nil {
 		t.Errorf("Serve: %v", err)
 	}
-	for _, want := range []string{"shutdown started", "shutdown complete"} {
+	for _, want := range []string{"shutdown started", "http server stopped"} {
 		if !strings.Contains(f.logs.String(), want) {
 			t.Errorf("logs do not contain %q", want)
 		}
@@ -129,7 +129,7 @@ func TestServeForcesCloseAfterTimeout(t *testing.T) {
 	if r := <-response; r.err == nil {
 		t.Error("connection was not closed")
 	}
-	if strings.Contains(f.logs.String(), "shutdown complete") {
+	if strings.Contains(f.logs.String(), "http server stopped") {
 		t.Error("forced shutdown must not be logged as complete")
 	}
 }

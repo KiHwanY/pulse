@@ -25,6 +25,14 @@ type fileConfig struct {
 	Display struct {
 		Timezone *string `yaml:"timezone"`
 	} `yaml:"display"`
+	Collector struct {
+		Interval *string `yaml:"interval"`
+		Host     *string `yaml:"host"`
+	} `yaml:"collector"`
+	Storage struct {
+		Path      *string `yaml:"path"`
+		Retention *string `yaml:"retention"`
+	} `yaml:"storage"`
 }
 
 func readFile(path string) (fileConfig, error) {

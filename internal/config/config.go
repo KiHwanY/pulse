@@ -10,7 +10,9 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"regexp"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -23,11 +25,19 @@ const (
 	envLogLevel         = "PULSE_LOG_LEVEL"
 	envLogFormat        = "PULSE_LOG_FORMAT"
 	envTimezone         = "PULSE_TIMEZONE"
+	envCollectInterval  = "PULSE_COLLECT_INTERVAL"
+	envHostName         = "PULSE_HOST_NAME"
+	envStoragePath      = "PULSE_STORAGE_PATH"
+	envStorageRetention = "PULSE_STORAGE_RETENTION"
 	envTelegramBotToken = "PULSE_TELEGRAM_BOT_TOKEN"
 	envAgentToken       = "PULSE_AGENT_TOKEN" //nolint:gosec // 토큰이 아니라 환경변수 이름이다
 
 	minShutdownTimeout = time.Second
 	maxShutdownTimeout = 60 * time.Second
+	minCollectInterval = 5 * time.Second
+	maxCollectInterval = 60 * time.Second
+	minRetention       = 24 * time.Hour
+	maxRetention       = 336 * time.Hour
 )
 
 // LookupEnv는 환경변수를 읽는다. 운영에서는 os.LookupEnv를 넣는다.
@@ -35,11 +45,13 @@ type LookupEnv func(key string) (string, bool)
 
 // Config는 검증을 마친 최종 설정이다.
 type Config struct {
-	Server   ServerConfig   `json:"server"`
-	Log      LogConfig      `json:"log"`
-	Display  DisplayConfig  `json:"display"`
-	Telegram TelegramConfig `json:"telegram"`
-	Agent    AgentConfig    `json:"agent"`
+	Server    ServerConfig    `json:"server"`
+	Log       LogConfig       `json:"log"`
+	Display   DisplayConfig   `json:"display"`
+	Collector CollectorConfig `json:"collector"`
+	Storage   StorageConfig   `json:"storage"`
+	Telegram  TelegramConfig  `json:"telegram"`
+	Agent     AgentConfig     `json:"agent"`
 }
 
 // ServerConfig는 HTTP 서버 설정이다.
@@ -82,6 +94,34 @@ type DisplayConfig struct {
 	Location *time.Location `json:"-"`
 }
 
+// CollectorConfig는 지표 수집 설정이다.
+type CollectorConfig struct {
+	Interval time.Duration
+	Host     string // 비어 있으면 운영체제의 호스트 이름을 쓴다
+}
+
+// MarshalJSON은 기간을 문자열로 출력한다.
+func (c CollectorConfig) MarshalJSON() ([]byte, error) {
+	return json.Marshal(struct {
+		Interval string `json:"interval"`
+		Host     string `json:"host"`
+	}{c.Interval.String(), c.Host})
+}
+
+// StorageConfig는 저장소 설정이다.
+type StorageConfig struct {
+	Path      string
+	Retention time.Duration
+}
+
+// MarshalJSON은 기간을 문자열로 출력한다.
+func (c StorageConfig) MarshalJSON() ([]byte, error) {
+	return json.Marshal(struct {
+		Path      string `json:"path"`
+		Retention string `json:"retention"`
+	}{c.Path, c.Retention.String()})
+}
+
 // TelegramConfig는 텔레그램 설정이다. 토큰은 환경변수로만 받는다.
 type TelegramConfig struct {
 	BotToken Secret `json:"bot_token"`
@@ -122,6 +162,9 @@ func Load(path string, lookup LookupEnv) (Config, error) {
 		logLevel:        "info",
 		logFormat:       "text",
 		timezone:        "Asia/Seoul",
+		interval:        "10s",
+		storagePath:     "data/pulse.db",
+		retention:       "168h",
 	}
 	if path != "" {
 		file, err := readFile(path)
@@ -141,6 +184,10 @@ type rawConfig struct {
 	logLevel        string
 	logFormat       string
 	timezone        string
+	interval        string
+	hostName        string
+	storagePath     string
+	retention       string
 	telegramToken   Secret
 	agentToken      Secret
 }
@@ -151,6 +198,10 @@ func (r *rawConfig) applyFile(f fileConfig) {
 	override(&r.logLevel, f.Log.Level)
 	override(&r.logFormat, f.Log.Format)
 	override(&r.timezone, f.Display.Timezone)
+	override(&r.interval, f.Collector.Interval)
+	override(&r.hostName, f.Collector.Host)
+	override(&r.storagePath, f.Storage.Path)
+	override(&r.retention, f.Storage.Retention)
 }
 
 func override(dst, src *string) {
@@ -161,11 +212,15 @@ func override(dst, src *string) {
 
 func (r *rawConfig) applyEnv(lookup LookupEnv) {
 	for key, dst := range map[string]*string{
-		envListen:          &r.listen,
-		envShutdownTimeout: &r.shutdownTimeout,
-		envLogLevel:        &r.logLevel,
-		envLogFormat:       &r.logFormat,
-		envTimezone:        &r.timezone,
+		envListen:           &r.listen,
+		envShutdownTimeout:  &r.shutdownTimeout,
+		envLogLevel:         &r.logLevel,
+		envLogFormat:        &r.logFormat,
+		envTimezone:         &r.timezone,
+		envCollectInterval:  &r.interval,
+		envHostName:         &r.hostName,
+		envStoragePath:      &r.storagePath,
+		envStorageRetention: &r.retention,
 	} {
 		if value, ok := lookup(key); ok && value != "" {
 			*dst = value
@@ -210,16 +265,47 @@ func (r *rawConfig) validate() (Config, error) {
 		errs = append(errs, fmt.Errorf("display.timezone (%s): must be a valid IANA time zone such as Asia/Seoul", envTimezone))
 	}
 
+	// 60초의 약수만 받아 수집 시각이 분 경계와 집계 간격에 맞게 한다.
+	interval, err := time.ParseDuration(r.interval)
+	if err != nil || interval < minCollectInterval || interval > maxCollectInterval || time.Minute%interval != 0 || interval%time.Second != 0 {
+		errs = append(errs, fmt.Errorf("collector.interval (%s): must be one of 5s, 6s, 10s, 12s, 15s, 20s, 30s, 60s", envCollectInterval))
+	}
+
+	if r.hostName != "" {
+		if err := ValidateHostName(r.hostName); err != nil {
+			errs = append(errs, fmt.Errorf("collector.host (%s): %w", envHostName, err))
+		}
+	}
+
+	if r.storagePath == "" || strings.ContainsRune(r.storagePath, 0) || strings.HasSuffix(r.storagePath, "/") {
+		errs = append(errs, fmt.Errorf("storage.path (%s): must be a file path", envStoragePath))
+	}
+
+	retention, err := time.ParseDuration(r.retention)
+	if err != nil || retention < minRetention || retention > maxRetention || retention%time.Hour != 0 {
+		errs = append(errs, fmt.Errorf("storage.retention (%s): must be whole hours between 24h and 336h", envStorageRetention))
+	}
+
 	if len(errs) > 0 {
 		return Config{}, errors.Join(errs...)
 	}
 	return Config{
-		Server:   ServerConfig{Listen: r.listen, ShutdownTimeout: timeout},
-		Log:      LogConfig{Level: r.logLevel, Format: r.logFormat},
-		Display:  DisplayConfig{Timezone: r.timezone, Location: location},
-		Telegram: TelegramConfig{BotToken: r.telegramToken},
-		Agent:    AgentConfig{Token: r.agentToken},
+		Server:    ServerConfig{Listen: r.listen, ShutdownTimeout: timeout},
+		Log:       LogConfig{Level: r.logLevel, Format: r.logFormat},
+		Display:   DisplayConfig{Timezone: r.timezone, Location: location},
+		Collector: CollectorConfig{Interval: interval, Host: r.hostName},
+		Storage:   StorageConfig{Path: r.storagePath, Retention: retention},
+		Telegram:  TelegramConfig{BotToken: r.telegramToken},
+		Agent:     AgentConfig{Token: r.agentToken},
 	}, nil
+}
+
+// ValidateHostName은 지표에 붙일 호스트 이름을 검사한다.
+func ValidateHostName(name string) error {
+	if !regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`).MatchString(name) {
+		return errors.New("must be 1 to 64 letters, digits, dots, underscores or hyphens")
+	}
+	return nil
 }
 
 // validateListen은 루프백 주소만 허용한다. 대시보드 인증이 생기는 6단계까지

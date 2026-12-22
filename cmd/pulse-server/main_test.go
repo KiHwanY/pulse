@@ -3,9 +3,15 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
+	"io"
 	"net"
+	"net/http"
+	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/KiHwanY/pulse/internal/config"
 )
@@ -46,6 +52,8 @@ func TestRunExitCodes(t *testing.T) {
 		{"positional argument", []string{"serve"}, nil, exitConfig, "positional"},
 		{"missing config file", []string{"-config", "missing.yaml"}, nil, exitConfig, "missing.yaml"},
 		{"external address", nil, map[string]string{"PULSE_LISTEN": "0.0.0.0:8080"}, exitConfig, "server.listen"},
+		{"external address creates no database", nil, map[string]string{"PULSE_LISTEN": "0.0.0.0:1", "PULSE_STORAGE_PATH": "never/pulse.db"}, exitConfig, "server.listen"},
+		{"storage is a folder", nil, map[string]string{"PULSE_STORAGE_PATH": "."}, exitError, "storage.path"},
 		{"port in use", nil, map[string]string{"PULSE_LISTEN": busy.Addr().String()}, exitError, "listen on"},
 	}
 	for _, tt := range tests {
@@ -109,5 +117,129 @@ func TestSecretsNeverAppearInOutput(t *testing.T) {
 		if !strings.Contains(stdout.String(), "[REDACTED]") || !strings.Contains(stderr.String(), "[REDACTED]") {
 			t.Errorf("format %s: masked token is missing: %s", format, output)
 		}
+	}
+}
+
+// startServer는 서버를 실행하고 주소와 종료 함수를 반환한다.
+func startServer(t *testing.T, env map[string]string) (addr string, stop func() string) {
+	t.Helper()
+	env["PULSE_LISTEN"], env["PULSE_LOG_FORMAT"] = "127.0.0.1:0", "json"
+	ctx, cancel := context.WithCancel(t.Context())
+	logs := &startWatcher{addr: make(chan string, 1)}
+	done := make(chan error, 1)
+	go func() { done <- run(ctx, nil, envFrom(env), io.Discard, logs) }()
+	select {
+	case addr = <-logs.addr:
+	case err := <-done:
+		cancel()
+		t.Fatalf("server did not start: %v", err)
+	}
+	return addr, func() string {
+		cancel()
+		if err := <-done; err != nil {
+			t.Errorf("run: %v", err)
+		}
+		return logs.String()
+	}
+}
+
+// startWatcher는 시작 로그에서 주소를 꺼낸다.
+type startWatcher struct {
+	bytes.Buffer
+	addr chan string
+}
+
+func (w *startWatcher) Write(p []byte) (int, error) {
+	var line struct{ Msg, Addr string }
+	if err := json.Unmarshal(p, &line); err == nil && line.Msg == "server started" {
+		w.addr <- line.Addr
+	}
+	return w.Buffer.Write(p)
+}
+
+func getJSON(t *testing.T, url string, out any) {
+	t.Helper()
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, url, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = errors.Join(json.NewDecoder(res.Body).Decode(out), res.Body.Close())
+	if err != nil || res.StatusCode != http.StatusOK {
+		t.Fatalf("GET %s: status %d, %v", url, res.StatusCode, err)
+	}
+}
+
+func TestCollectsStoresAndServes(t *testing.T) {
+	t.Chdir(t.TempDir())
+	env := map[string]string{"PULSE_COLLECT_INTERVAL": "5s", "PULSE_HOST_NAME": "test-host"}
+	addr, stop := startServer(t, env)
+
+	// 같은 데이터베이스로는 두 번째 서버를 띄울 수 없다.
+	err := run(t.Context(), nil, envFrom(map[string]string{"PULSE_LISTEN": "127.0.0.1:0"}), io.Discard, io.Discard)
+	if exitCode(err) != exitError || !strings.Contains(err.Error(), "storage.path: database is in use by another process") {
+		t.Errorf("second server: %v", err)
+	}
+
+	type point struct{ Avg []*float64 }
+	saved := func(addr string) (n int) {
+		var p point
+		getJSON(t, "http://"+addr+"/api/v1/query?metric=mem.used_percent", &p)
+		for _, v := range p.Avg {
+			if v != nil {
+				n++
+			}
+		}
+		return n
+	}
+	var status struct {
+		Host    string
+		Storage struct{ State string }
+	}
+	// 조회 구간은 끝 시각을 포함하지 않아 저장 직후에는 아직 보이지 않을 수 있다.
+	for deadline := time.Now().Add(15 * time.Second); status.Storage.State != "up" || saved(addr) == 0; time.Sleep(50 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("nothing was saved: %+v", status)
+		}
+		getJSON(t, "http://"+addr+"/api/v1/status", &status)
+	}
+	before := saved(addr)
+	if status.Host != "test-host" || before == 0 {
+		t.Errorf("status = %+v, %d points", status, before)
+	}
+
+	logs := stop()
+	order := []string{"shutdown started", "http server stopped", "shutdown complete"}
+	last := -1
+	for _, message := range order {
+		i := strings.Index(logs, message)
+		if i <= last {
+			t.Errorf("%q is missing or out of order in %s", message, logs)
+		}
+		last = i
+	}
+
+	if strings.Contains(logs, "accessible to other users") {
+		t.Error("warned about a private database")
+	}
+
+	if err := os.Chmod("data/pulse.db", 0o644); err != nil { //nolint:gosec // 넓은 권한의 경고를 시험한다
+		t.Fatal(err)
+	}
+	addr, stop = startServer(t, env)
+	if after := saved(addr); after < before {
+		t.Errorf("%d points after restart, had %d", after, before)
+	}
+	if logs := stop(); !strings.Contains(logs, "accessible to other users") {
+		t.Errorf("no warning about database permissions in %s", logs)
+	}
+}
+
+func TestHostName(t *testing.T) {
+	if name, err := hostName("configured"); err != nil || name != "configured" {
+		t.Errorf("got %q, %v", name, err)
 	}
 }

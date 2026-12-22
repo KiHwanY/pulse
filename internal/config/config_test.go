@@ -90,6 +90,34 @@ func TestLoadPrecedence(t *testing.T) {
 
 func ptr(s string) *string { return &s }
 
+func TestLoadCollectorAndStorage(t *testing.T) {
+	yaml := "collector:\n  interval: 1m\n  host: from-yaml\nstorage:\n  path: a.db\n  retention: 24h\n"
+	tests := []struct {
+		name string
+		yaml string
+		env  map[string]string
+		coll CollectorConfig
+		stor StorageConfig
+	}{
+		{"defaults", "", nil, CollectorConfig{10 * time.Second, ""}, StorageConfig{"data/pulse.db", 168 * time.Hour}},
+		{"yaml", yaml, nil, CollectorConfig{time.Minute, "from-yaml"}, StorageConfig{"a.db", 24 * time.Hour}},
+		{"env", yaml, map[string]string{
+			envCollectInterval: "5s", envHostName: "web-1", envStoragePath: "b.db", envStorageRetention: "336h",
+		}, CollectorConfig{5 * time.Second, "web-1"}, StorageConfig{"b.db", 336 * time.Hour}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg, err := Load(writeConfig(t, tt.yaml), envFrom(tt.env))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cfg.Collector != tt.coll || cfg.Storage != tt.stor {
+				t.Errorf("got %+v %+v, want %+v %+v", cfg.Collector, cfg.Storage, tt.coll, tt.stor)
+			}
+		})
+	}
+}
+
 func TestLoadSecretsFromEnv(t *testing.T) {
 	cfg, err := Load("", envFrom(map[string]string{envTelegramBotToken: "bot", envAgentToken: "agent"}))
 	if err != nil {
@@ -117,6 +145,17 @@ func TestLoadRejectsInvalidValues(t *testing.T) {
 		{"log level", envLogLevel, "verbose", "log.level"},
 		{"log format", envLogFormat, "xml", "log.format"},
 		{"timezone", envTimezone, "Asia/Nowhere", "display.timezone"},
+		{"interval too short", envCollectInterval, "4s", "collector.interval"},
+		{"interval too long", envCollectInterval, "2m", "collector.interval"},
+		{"interval not a divisor", envCollectInterval, "7s", "collector.interval"},
+		{"interval fraction", envCollectInterval, "7500ms", "collector.interval"},
+		{"host with space", envHostName, "web 1", "collector.host"},
+		{"host too long", envHostName, strings.Repeat("a", 65), "collector.host"},
+		{"storage folder", envStoragePath, "data/", "storage.path"},
+		{"storage nul", envStoragePath, "a\x00b", "storage.path"},
+		{"retention too short", envStorageRetention, "23h", "storage.retention"},
+		{"retention too long", envStorageRetention, "337h", "storage.retention"},
+		{"retention fraction", envStorageRetention, "24h30m", "storage.retention"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -163,6 +202,7 @@ func TestLoadRejectsBadYAMLWithoutLeakingValues(t *testing.T) {
 		{"duplicate key", "server:\nserver:\n", "line 2"},
 		{"two documents", "server:\n---\nlog:\n", "exactly one"},
 		{"empty listen", "server:\n  listen: \"\"\n", "server.listen"},
+		{"empty storage path", "storage:\n  path: \"\"\n", "storage.path"},
 		{"empty timezone", "display:\n  timezone: \"\"\n", "display.timezone"},
 	}
 	for _, tt := range tests {

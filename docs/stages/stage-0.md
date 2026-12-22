@@ -267,7 +267,7 @@ type Store interface {
 | --- | --- |
 | 인증 없는 화면이 외부에 노출됨 | 루프백이 아닌 주소는 실행을 거부한다(AC9). 원격 서버는 SSH 터널로 접속한다 |
 | 비밀값이 로그·커밋에 노출됨 | `Secret` 타입, YAML 토큰 거부, `.env` 는 `.gitignore`, 예시 파일에는 빈 값만 |
-| 외부 웹페이지가 로컬 대시보드를 읽음 (DNS rebinding) | 0단계는 민감 정보와 변경 동작이 없다. 실제 지표를 보여주는 2단계에서 Host 헤더 검증을 넣는다 |
+| 외부 웹페이지가 로컬 대시보드를 읽음 (DNS rebinding) | 0단계는 민감 정보와 변경 동작이 없다. 실제 지표가 나오는 1단계에서 Host 헤더 검증을 넣는다 |
 | 외부에서 받은 파일의 변조 | HTMX는 공식 문서의 SRI 해시(`sha384-2OatzQy1H+Zd/IIrjr1TcuDGqLXeHhbooAyJY1KdQMKnr4LZ22k31GBLdYKHmVjg`)와 대조한 뒤 커밋하고 버전과 출처를 남긴다. Go 모듈은 `go.sum` 으로 검증한다 |
 | templ이 v1 이전이라 호환성이 깨질 수 있음 | 버전을 고정하고 업그레이드는 별도 커밋으로 한다. templ 코드는 `internal/web` 안에만 둔다 |
 | YAML v4.0.0이 나온 지 약 7주밖에 안 됨 | 사용 범위를 `config` 패키지의 단순 디코딩으로 제한한다. 문제가 생기면 같은 조직의 v3로 바꾼다 |
