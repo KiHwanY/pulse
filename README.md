@@ -11,7 +11,7 @@
 | 0. 기반 | 프로젝트 뼈대, HTTP 서버, 설정, 샘플 화면, 저장소 선정 | 완료 |
 | 1. 단일 호스트 수집·저장 | CPU·메모리·디스크·네트워크 수집, 저장, 조회 API | 완료 |
 | 2. 대시보드 | 차트, 실시간 갱신, 기간 선택 | 완료 |
-| 3. 알림 | 임계값 규칙, 텔레그램 알림·복구 알림 | 예정 |
+| 3. 알림 | 임계값 규칙, 텔레그램 알림·복구 알림 | 설계 완료, 구현 예정 |
 | 4. 다중 호스트 | 에이전트 분리, 토큰 인증, 호스트 상태 | 예정 |
 | 5. 컨테이너·보존 | Docker 지표, 다운샘플링 | 예정 |
 | 6. 배포·운영 | systemd, Dockerfile, 대시보드 인증 | 예정 |
@@ -112,4 +112,5 @@ ssh -L 8080:127.0.0.1:8080 user@server
 - [0단계 설계](docs/stages/stage-0.md)와 [QA 보고서](docs/qa/stage-0-report.md)
 - [1단계 설계](docs/stages/stage-1.md)와 [QA 보고서](docs/qa/stage-1-report.md)
 - [2단계 설계](docs/stages/stage-2.md)와 [QA 보고서](docs/qa/stage-2-report.md)
+- [3단계 설계](docs/stages/stage-3.md)
 - [개발 규칙](CLAUDE.md)
