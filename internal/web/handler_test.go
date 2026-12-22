@@ -27,6 +27,7 @@ func testDeps(t *testing.T) Deps {
 		Status:   func() StatusData { return StatusData{} },
 		Host:     "web-1",
 		Interval: 10 * time.Second,
+		Done:     t.Context().Done(),
 	}
 }
 
@@ -55,6 +56,11 @@ func TestRoutes(t *testing.T) {
 		{"GET", "/fragments/status", 200, "text/html", "가동 시간"},
 		{"GET", "/static/htmx.min.js", 200, "text/javascript", "htmx"},
 		{"GET", "/static/app.css", 200, "text/css", "main"},
+		{"GET", "/static/app.js", 200, "text/javascript", "uPlot"},
+		{"GET", "/static/uPlot.iife.min.js", 200, "text/javascript", "uPlot"},
+		{"GET", "/static/uPlot.min.css", 200, "text/css", "uplot"},
+		{"GET", "/static/htmx-ext-sse.min.js", 200, "text/javascript", "sse"},
+		{"GET", "/static/LICENSES.txt", 200, "text/plain", "Leon Sorokin"},
 		{"GET", "/static/favicon.svg", 200, "image/svg+xml", "<svg"},
 		{"GET", "/static/", 404, "", ""},
 		{"GET", "/static/missing.js", 404, "", ""},
@@ -62,6 +68,7 @@ func TestRoutes(t *testing.T) {
 		{"GET", "/missing", 404, "", ""},
 		{"POST", "/", 405, "", ""},
 		{"POST", "/healthz", 405, "", ""},
+		{"POST", "/events", 405, "", ""},
 	}
 	for _, tt := range tests {
 		t.Run(tt.method+" "+tt.path, func(t *testing.T) {
@@ -105,7 +112,7 @@ func TestStatusUsesConfiguredTimezoneAndUptime(t *testing.T) {
 	now = now.Add(90 * time.Second)
 
 	_, body := serveRequest(t, h, "GET", "/fragments/status")
-	for _, want := range []string{"2026-01-02 00:01:30 KST", "1m30s"} {
+	for _, want := range []string{`data-clock="00:01:30 KST"`, "1m30s"} {
 		if !strings.Contains(body, want) {
 			t.Errorf("fragment does not contain %q: %s", want, body)
 		}
@@ -137,6 +144,7 @@ func TestNewHandlerRequiresAllDependencies(t *testing.T) {
 		"status":   func(d *Deps) { d.Status = nil },
 		"host":     func(d *Deps) { d.Host = "" },
 		"interval": func(d *Deps) { d.Interval = 0 },
+		"done":     func(d *Deps) { d.Done = nil },
 	}
 	for name, remove := range tests {
 		t.Run(name, func(t *testing.T) {

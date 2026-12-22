@@ -259,9 +259,10 @@ func (r *rawConfig) validate() (Config, error) {
 		errs = append(errs, fmt.Errorf("log.format (%s): must be one of text, json", envLogFormat))
 	}
 
-	// LoadLocation은 빈 문자열을 UTC로 받아들이므로 따로 거른다.
+	// LoadLocation은 빈 문자열과 Local도 받아들이지만, 브라우저의 차트는 IANA
+	// 이름만 이해하므로 따로 거른다.
 	location, err := time.LoadLocation(r.timezone)
-	if err != nil || r.timezone == "" {
+	if err != nil || r.timezone == "" || r.timezone == "Local" {
 		errs = append(errs, fmt.Errorf("display.timezone (%s): must be a valid IANA time zone such as Asia/Seoul", envTimezone))
 	}
 

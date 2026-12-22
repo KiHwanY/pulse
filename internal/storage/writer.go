@@ -63,6 +63,7 @@ type Writer struct {
 	queue    []Batch
 	inflight int // queue 앞쪽에서 지금 저장 중인 배치 수
 	evicted  int // 저장 중에 밀려난 배치 수. 저장이 실패하면 버린 것이 된다
+	latest   Batch
 	status   WriterStatus
 }
 
@@ -97,6 +98,7 @@ func (w *Writer) Enqueue(b Batch) {
 		}
 	}
 	w.queue = append(w.queue, b)
+	w.latest = b
 	w.mu.Unlock()
 
 	if firstDrop {
@@ -106,6 +108,14 @@ func (w *Writer) Enqueue(b Batch) {
 	case w.wake <- struct{}{}:
 	default:
 	}
+}
+
+// Latest는 마지막으로 받아들인 배치를 반환한다. 저장이 실패해도 갱신된다.
+// Samples는 넘긴 쪽과 함께 쓰는 슬라이스이므로 양쪽 모두 고치면 안 된다.
+func (w *Writer) Latest() (Batch, bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.latest, !w.latest.At.IsZero()
 }
 
 // Status는 현재 저장 상태의 복사본을 반환한다. 데이터베이스를 건드리지 않아

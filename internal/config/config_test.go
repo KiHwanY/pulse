@@ -145,6 +145,7 @@ func TestLoadRejectsInvalidValues(t *testing.T) {
 		{"log level", envLogLevel, "verbose", "log.level"},
 		{"log format", envLogFormat, "xml", "log.format"},
 		{"timezone", envTimezone, "Asia/Nowhere", "display.timezone"},
+		{"local timezone", envTimezone, "Local", "display.timezone"},
 		{"interval too short", envCollectInterval, "4s", "collector.interval"},
 		{"interval too long", envCollectInterval, "2m", "collector.interval"},
 		{"interval not a divisor", envCollectInterval, "7s", "collector.interval"},

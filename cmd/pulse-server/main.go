@@ -141,6 +141,7 @@ func serve(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 		Status:   pipeline.status,
 		Host:     host,
 		Interval: cfg.Collector.Interval,
+		Done:     ctx.Done(),
 	})
 	if err != nil {
 		return errors.Join(err, store.Close())
@@ -225,7 +226,8 @@ func newPipeline(cfg config.Config, host string, store storage.Store, logger *sl
 }
 
 func (p *pipeline) status() web.StatusData {
-	return web.StatusData{Collectors: p.collector.Status(), Storage: p.writer.Status()}
+	latest, _ := p.writer.Latest() // 없으면 시각이 zero다
+	return web.StatusData{Collectors: p.collector.Status(), Storage: p.writer.Status(), Latest: latest}
 }
 
 // start는 수집과 저장을 시작한다. ctx가 취소되면 수집이 먼저 끝나고, 그 뒤에

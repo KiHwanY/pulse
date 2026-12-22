@@ -238,6 +238,30 @@ func TestCollectsStoresAndServes(t *testing.T) {
 	}
 }
 
+func TestShutdownEndsLiveConnections(t *testing.T) {
+	t.Chdir(t.TempDir())
+	addr, stop := startServer(t, map[string]string{"PULSE_HOST_NAME": "test-host"})
+	for range 4 {
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://"+addr+"/events", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = res.Body.Close() }() // 서버가 먼저 닫는다
+		if res.StatusCode != http.StatusOK {
+			t.Fatalf("status %d", res.StatusCode)
+		}
+	}
+	began := time.Now()
+	logs := stop()
+	if took := time.Since(began); took > 2*time.Second || !strings.Contains(logs, "http server stopped") {
+		t.Errorf("shutdown took %s: %s", took, logs)
+	}
+}
+
 func TestHostName(t *testing.T) {
 	if name, err := hostName("configured"); err != nil || name != "configured" {
 		t.Errorf("got %q, %v", name, err)

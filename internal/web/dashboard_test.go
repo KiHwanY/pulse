@@ -1,0 +1,374 @@
+package web
+
+import (
+	"errors"
+	"html"
+	"net/http"
+	"net/url"
+	"regexp"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/KiHwanY/pulse/internal/collector"
+	"github.com/KiHwanY/pulse/internal/storage"
+)
+
+const gib = 1 << 30
+
+// dashboardNow는 KST로 14:03:22다.
+func dashboardNow() time.Time { return time.Date(2026, 1, 10, 5, 3, 22, 0, time.UTC) }
+
+func up(name string) collector.ProbeStatus {
+	return collector.ProbeStatus{Name: name, State: storage.StateUp, LastSuccess: dashboardNow().Add(-2 * time.Second)}
+}
+
+// healthyStatus는 모든 항목이 정상인 상태다. 테스트마다 일부만 바꾼다.
+func healthyStatus() StatusData {
+	at := dashboardNow().Add(-2 * time.Second)
+	return StatusData{
+		Collectors: []collector.ProbeStatus{
+			up("cpu"), up("memory"), up("swap"), up("network"), up("disk"), up("disk:/"), up("disk:/data"),
+		},
+		Storage: storage.WriterStatus{State: storage.StateUp, LastSuccess: at, Stats: storage.Stats{FileBytes: 32 << 20}},
+		Latest: storage.Batch{Host: "web-1", At: at, Samples: []storage.Sample{
+			{Metric: collector.MetricCPUUsage, Value: 12.5},
+			{Metric: collector.MetricMemPercent, Value: 41.2},
+			{Metric: collector.MetricMemUsed, Value: 6.6 * gib},
+			{Metric: collector.MetricMemTotal, Value: 16 * gib},
+			{Metric: collector.MetricSwapPercent, Value: 3.1},
+			{Metric: collector.MetricDiskPercent, Label: "/", Value: 62.1},
+			{Metric: collector.MetricDiskUsed, Label: "/", Value: 58.2 * gib},
+			{Metric: collector.MetricDiskTotal, Label: "/", Value: 93.7 * gib},
+			{Metric: collector.MetricDiskPercent, Label: "/data", Value: 77.7},
+			{Metric: collector.MetricNetReceive, Label: "eth0", Value: 1.25 * (1 << 20)},
+			{Metric: collector.MetricNetTransmit, Label: "eth0", Value: 88 * 1024},
+		}},
+	}
+}
+
+func setProbe(d *StatusData, name string, state storage.State, reason string) {
+	for i := range d.Collectors {
+		if d.Collectors[i].Name == name {
+			d.Collectors[i].State, d.Collectors[i].Reason = state, reason
+		}
+	}
+}
+
+func removeSamples(d *StatusData, metrics ...string) {
+	var kept []storage.Sample
+	for _, s := range d.Latest.Samples {
+		if !slices.Contains(metrics, s.Metric) {
+			kept = append(kept, s)
+		}
+	}
+	d.Latest.Samples = kept
+}
+
+func dashboardHandler(t *testing.T, data StatusData, store *fakeStore) http.Handler {
+	t.Helper()
+	d := testDeps(t)
+	d.Now, d.Store = dashboardNow, store
+	d.Status = func() StatusData { return data }
+	h, err := NewHandler(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return h
+}
+
+// visibleText는 태그를 빼고 공백을 하나로 줄인 글자다.
+func visibleText(body string) string {
+	text := regexp.MustCompile(`<[^>]*>`).ReplaceAllString(body, " ")
+	return strings.Join(strings.Fields(html.UnescapeString(text)), " ")
+}
+
+func TestDashboardStates(t *testing.T) {
+	values := []string{"12.5 %", "41.2 %", "3.1 %", "62.1 %", "77.7 %", "6.6 GiB", "58.2 GiB", "1.2 MiB/s", "88.0 KiB/s", "<meter"}
+	tests := []struct {
+		name   string
+		change func(*StatusData)
+		want   []string
+		absent []string
+	}{
+		{
+			name:   "all up",
+			change: func(*StatusData) {},
+			want: []string{
+				"모든 수집 항목 정상 마지막 수집 14:03:20 KST (2초 전)",
+				"CPU 12.5 % 정상", "메모리 41.2 % 6.6 GiB / 16.0 GiB 정상", "스왑 3.1 % 정상",
+				"/data 77.7 % 정상 / 62.1 % 58.2 GiB / 93.7 GiB 정상", // 사용률이 높은 순서
+				"eth0 1.2 MiB/s 88.0 KiB/s 정상", "저장 정상 · 32.0 MiB",
+			},
+			absent: []string{"실패", "수집 중"},
+		},
+		{
+			name:   "before the first batch",
+			change: func(d *StatusData) { *d = StatusData{} },
+			want:   []string{"수집 중 CPU - 수집 중 메모리 - 수집 중 스왑 - 수집 중", "저장 첫 저장 대기 중"},
+			absent: append([]string{"마지막 수집", "정상", "0001"}, values...),
+		},
+		{
+			name: "rates need a second sample",
+			change: func(d *StatusData) {
+				removeSamples(d, collector.MetricCPUUsage, collector.MetricNetReceive, collector.MetricNetTransmit)
+			},
+			want:   []string{"수집 중 마지막 수집", "CPU - 수집 중", "네트워크 수집 수집 중"},
+			absent: []string{"12.5 %"},
+		},
+		{
+			name:   "no swap",
+			change: func(d *StatusData) { removeSamples(d, collector.MetricSwapPercent) },
+			want:   []string{"모든 수집 항목 정상", "스왑 - 사용 안 함"},
+			absent: []string{"3.1 %"},
+		},
+		{
+			name:   "read error",
+			change: func(d *StatusData) { setProbe(d, "cpu", storage.StateDown, "error") },
+			want:   []string{"수집 실패 1건", "CPU - 실패: 읽기 오류 · 마지막 성공 14:03:20 KST", "메모리 41.2 %"},
+			absent: []string{"12.5 %"},
+		},
+		{
+			name: "timeout without any success",
+			change: func(d *StatusData) {
+				setProbe(d, "memory", storage.StateDown, "timeout")
+				d.Collectors[1].LastSuccess = time.Time{}
+			},
+			want:   []string{"수집 실패 1건", "메모리 - 실패: 시간 초과 스왑"},
+			absent: []string{"41.2 %", "6.6 GiB", "0001"},
+		},
+		{
+			name: "stuck disk goes last",
+			change: func(d *StatusData) {
+				setProbe(d, "disk:/data", storage.StateDown, "stuck")
+				setProbe(d, "network", storage.StateDown, "error")
+			},
+			want: []string{
+				"수집 실패 2건", "/ 62.1 %", "정상 /data - 실패: 응답 없음(이전 호출이 끝나지 않음) · 마지막 성공 14:03:20 KST",
+				"eth0 - - 실패: 읽기 오류",
+			},
+			absent: []string{"77.7 %", "1.2 MiB/s", "88.0 KiB/s"},
+		},
+		{
+			name:   "unknown mount",
+			change: func(d *StatusData) { setProbe(d, "disk:/data", storage.StateUnknown, "") },
+			want:   []string{"/data - 확인 불가"},
+			absent: []string{"77.7 %", "정상 마지막 수집"},
+		},
+		{
+			name:   "exactly three intervals old",
+			change: func(d *StatusData) { d.Latest.At = dashboardNow().Add(-30 * time.Second) },
+			want:   []string{"모든 수집 항목 정상", "(30초 전)", "12.5 %"},
+		},
+		{
+			name:   "stale",
+			change: func(d *StatusData) { d.Latest.At = dashboardNow().Add(-31 * time.Second) },
+			want:   []string{"수집이 멈췄습니다. 마지막 수집 14:02:51 KST", "CPU - 갱신 안 됨", "/data - 갱신 안 됨", "eth0 - - 갱신 안 됨"},
+			absent: append([]string{"초 전"}, values...),
+		},
+		{
+			name:   "stale since yesterday",
+			change: func(d *StatusData) { d.Latest.At = dashboardNow().Add(-24 * time.Hour) },
+			want:   []string{"수집이 멈췄습니다. 마지막 수집 2026-01-09 14:03:22 KST"},
+			absent: values,
+		},
+		{
+			name:   "batch time rounded up",
+			change: func(d *StatusData) { d.Latest.At = dashboardNow().Add(10 * time.Second) },
+			want:   []string{"모든 수집 항목 정상", "(0초 전)", "12.5 %"},
+		},
+		{
+			name:   "clock moved back",
+			change: func(d *StatusData) { d.Latest.At = dashboardNow().Add(11 * time.Second) },
+			want:   []string{"수집이 멈췄습니다"},
+			absent: values,
+		},
+		{
+			name: "disk full keeps current values",
+			change: func(d *StatusData) {
+				d.Storage = storage.WriterStatus{State: storage.StateDown, Reason: "disk_full", Queued: 60, Dropped: 7}
+				setProbe(d, "cpu", storage.StateDown, "error") // 요약에는 더 중요한 저장 실패만 나온다
+			},
+			want:   []string{"저장에 실패하고 있습니다", "저장 실패: 디스크 가득 참 · 대기 60건 · 버림 7건. 차트에는 저장된 값만 나옵니다", "41.2 %"},
+			absent: []string{"수집 실패 1건"},
+		},
+		{
+			name:   "three queued batches are normal",
+			change: func(d *StatusData) { d.Storage.Queued = 3 },
+			want:   []string{"모든 수집 항목 정상", "저장 정상"},
+		},
+		{
+			name: "storage hangs without failing",
+			change: func(d *StatusData) {
+				d.Storage.Queued = 4
+				setProbe(d, "memory", storage.StateDown, "error")
+			},
+			want:   []string{"저장이 늦어지고 있습니다", "저장 지연: 대기 4건. 차트에는 저장된 값만 나옵니다", "12.5 %"},
+			absent: []string{"저장 정상", "수집 실패 1건"},
+		},
+		{
+			name:   "swap is up before the first batch",
+			change: func(d *StatusData) { d.Latest = storage.Batch{} },
+			want:   []string{"스왑 - 수집 중"},
+			absent: []string{"사용 안 함"},
+		},
+		{
+			name: "stale wins over storage failure",
+			change: func(d *StatusData) {
+				d.Latest.At = dashboardNow().Add(-time.Hour)
+				d.Storage = storage.WriterStatus{State: storage.StateDown, Reason: "error"}
+			},
+			want:   []string{"수집이 멈췄습니다", "저장 실패: 오류"},
+			absent: append([]string{"저장에 실패하고"}, values...),
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			data := healthyStatus()
+			tt.change(&data)
+			res, body := serveRequest(t, dashboardHandler(t, data, &fakeStore{}), "GET", "/fragments/status")
+			if res.Code != 200 {
+				t.Fatalf("status %d", res.Code)
+			}
+			text := visibleText(body)
+			for _, want := range tt.want {
+				if !strings.Contains(text, want) {
+					t.Errorf("%q is missing in %s", want, text)
+				}
+			}
+			for _, absent := range tt.absent {
+				if strings.Contains(text, absent) || strings.HasPrefix(absent, "<") && strings.Contains(body, absent) {
+					t.Errorf("%q must not appear in %s", absent, body)
+				}
+			}
+		})
+	}
+}
+
+func TestDashboardFormatsBytes(t *testing.T) {
+	for v, want := range map[float64]string{
+		0: "0 B", 1023: "1023 B", 1023.96: "1.0 KiB", 1024: "1.0 KiB", 1536: "1.5 KiB",
+		1024*1024 - 1: "1.0 MiB", gib: "1.0 GiB", 1024 * gib: "1.0 TiB", 5000 * 1024 * gib: "4.9 PiB",
+	} {
+		if got := formatBytes(v); got != want {
+			t.Errorf("formatBytes(%v) = %q, want %q", v, got, want)
+		}
+	}
+}
+
+// pageStore에는 두 디스크와 두 인터페이스가 저장되어 있다.
+func pageStore() *fakeStore {
+	key := func(metric, label string) storage.SeriesKey {
+		return storage.SeriesKey{Host: "web-1", Metric: metric, Label: label}
+	}
+	return &fakeStore{series: []storage.SeriesKey{
+		key(collector.MetricDiskPercent, "/"), key(collector.MetricDiskPercent, "/data"), key(collector.MetricDiskUsed, "/hidden"),
+		key(collector.MetricNetReceive, "eth0"), key(collector.MetricNetReceive, "wlan0"),
+		key(collector.MetricSwapPercent, ""),
+	}}
+}
+
+func TestDashboardSelection(t *testing.T) {
+	busy := healthyStatus()
+	busy.Latest.Samples = append(busy.Latest.Samples,
+		storage.Sample{Metric: collector.MetricNetReceive, Label: "wlan0", Value: 1},
+		storage.Sample{Metric: collector.MetricNetTransmit, Label: "wlan0", Value: 5 << 20}) // 송신까지 더하면 가장 많다
+	tests := []struct {
+		name, path string
+		data       StatusData
+		current    string
+		selected   []string
+		seconds    string
+	}{
+		{"defaults", "/", busy, "1시간", []string{"/", "wlan0"}, "3600"},
+		{"no batch yet", "/", StatusData{}, "1시간", []string{"/", "eth0"}, "3600"},
+		{"everything chosen", "/?range=7d&disk=%2Fdata&net=eth0", busy, "7일", []string{"/data", "eth0"}, "604800"},
+		{"unknown choices", "/?range=24h&disk=/none&net=none", busy, "24시간", []string{"/", "wlan0"}, "86400"},
+		{"not a percentage series", "/?disk=/hidden", busy, "1시간", []string{"/", "wlan0"}, "3600"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			res, body := serveRequest(t, dashboardHandler(t, tt.data, pageStore()), "GET", tt.path)
+			if res.Code != 200 {
+				t.Fatalf("status %d", res.Code)
+			}
+			if m := regexp.MustCompile(`aria-current="page">([^<]*)<`).FindAllStringSubmatch(body, -1); len(m) != 1 || m[0][1] != tt.current {
+				t.Errorf("current range = %q, want %q", m, tt.current)
+			}
+			var selected []string
+			for _, m := range regexp.MustCompile(`<option value="([^"]*)" selected>`).FindAllStringSubmatch(body, -1) {
+				selected = append(selected, m[1])
+			}
+			if strings.Join(selected, " ") != strings.Join(tt.selected, " ") {
+				t.Errorf("selected = %q, want %q", selected, tt.selected)
+			}
+			q := url.Values{"disk": {tt.selected[0]}, "net": {tt.selected[1]}, "range": {"24h"}}
+			for _, want := range []string{
+				`data-seconds="` + tt.seconds + `"`, `href="/?` + html.EscapeString(q.Encode()) + `"`,
+				"디스크 " + tt.selected[0] + "</figcaption>", "네트워크 " + tt.selected[1] + "</figcaption>",
+			} {
+				if !strings.Contains(body, want) {
+					t.Errorf("page does not contain %s", want)
+				}
+			}
+			if n := strings.Count(body, "<figure"); n != 4 {
+				t.Errorf("%d charts, want 4", n)
+			}
+		})
+	}
+}
+
+func TestDashboardChartsOnlyStoredSeries(t *testing.T) {
+	_, body := serveRequest(t, dashboardHandler(t, healthyStatus(), &fakeStore{}), "GET", "/")
+	if n := strings.Count(body, "<figure"); n != 2 {
+		t.Errorf("%d charts without stored disks and networks, want 2", n)
+	}
+	if strings.Contains(body, collector.MetricSwapPercent) || strings.Contains(body, "<select") {
+		t.Error("page offers series that were never stored")
+	}
+	_, body = serveRequest(t, dashboardHandler(t, healthyStatus(), pageStore()), "GET", "/")
+	if !strings.Contains(body, collector.MetricSwapPercent) {
+		t.Error("stored swap series is missing")
+	}
+}
+
+func TestDashboardRejectsBadParameters(t *testing.T) {
+	h := dashboardHandler(t, healthyStatus(), pageStore())
+	for _, query := range []string{"range=2h-SECRET", "range=", "range=1h&range=7d", "SECRET=1", "disk=%zzSECRET", "disk=/&disk=/data"} {
+		res, body := serveRequest(t, h, "GET", "/?"+query)
+		if res.Code != 400 || !strings.HasPrefix(res.Header().Get("Content-Type"), "text/plain") || strings.Contains(body, "SECRET") {
+			t.Errorf("%s: status %d, body %q", query, res.Code, body)
+		}
+	}
+}
+
+func TestDashboardWorksWithoutSeriesList(t *testing.T) {
+	res, body := serveRequest(t, dashboardHandler(t, healthyStatus(), &fakeStore{err: errors.New("broken")}), "GET", "/")
+	if res.Code != 200 || !strings.Contains(body, "12.5 %") {
+		t.Errorf("status %d: %s", res.Code, body)
+	}
+}
+
+// awkwardPath는 HTML과 SSE 양쪽에서 문제가 될 수 있는 마운트 경로다.
+const awkwardPath = "/a\"'<script>alert(1)</script>\nb\rc&d"
+
+func TestDashboardEscapesAndHasNoInlineCode(t *testing.T) {
+	data := healthyStatus()
+	data.Collectors = append(data.Collectors, up("disk:"+awkwardPath))
+	data.Latest.Samples = append(data.Latest.Samples, storage.Sample{Metric: collector.MetricDiskPercent, Label: awkwardPath, Value: 99.9})
+	store := pageStore()
+	store.series = append(store.series, storage.SeriesKey{Host: "web-1", Metric: collector.MetricDiskPercent, Label: awkwardPath})
+	h := dashboardHandler(t, data, store)
+
+	inline := regexp.MustCompile(`(?i)<style|<[^>]*\s(style|on[a-z]+|hx-on[^=]*)=|<script(?:\s[^>]*)?>[^<]|<script>`)
+	for _, path := range []string{"/", "/?disk=" + url.QueryEscape(awkwardPath), "/fragments/status"} {
+		_, body := serveRequest(t, h, "GET", path)
+		if m := inline.FindString(body); m != "" {
+			t.Errorf("%s contains inline code %q", path, m)
+		}
+		if !strings.Contains(body, html.EscapeString(awkwardPath)) {
+			t.Errorf("%s does not show the escaped path", path)
+		}
+	}
+}

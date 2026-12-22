@@ -1,38 +1,161 @@
 package web
 
-templ indexPage(status statusData) {
+templ indexPage(page pageView) {
 	<!DOCTYPE html>
 	<html lang="ko">
 		<head>
 			<meta charset="utf-8"/>
 			<meta name="viewport" content="width=device-width, initial-scale=1"/>
 			<meta name="htmx-config" content='{"includeIndicatorStyles":false,"allowEval":false}'/>
-			<title>Pulse</title>
+			<title>{ page.Host } - Pulse</title>
 			<link rel="icon" type="image/svg+xml" href="/static/favicon.svg"/>
+			<link rel="stylesheet" href="/static/uPlot.min.css"/>
 			<link rel="stylesheet" href="/static/app.css"/>
 			<script src="/static/htmx.min.js" defer></script>
+			<script src="/static/htmx-ext-sse.min.js" defer></script>
+			<script src="/static/uPlot.iife.min.js" defer></script>
+			<script src="/static/app.js" defer></script>
 		</head>
 		<body>
-			<main>
-				<h1>Pulse</h1>
-				<section
-					id="status"
-					hx-get="/fragments/status"
-					hx-trigger="every 5s, click from:#refresh"
-				>
-					@statusView(status)
+			<header>
+				<h1>Pulse <span class="host">{ page.Host }</span></h1>
+				<p id="connection"></p>
+				<button id="refresh" type="button" hx-get="/fragments/status" hx-target="#status">지금 갱신</button>
+			</header>
+			<p id="announcer" class="visually-hidden" role="status"></p>
+			<main data-timezone={ page.Timezone } data-interval={ page.Interval } data-seconds={ page.Seconds }>
+				<noscript>
+					<p class="notice">JavaScript가 꺼져 있어 차트와 자동 갱신을 쓸 수 없습니다. 새로고침하면 현재 값이 갱신됩니다.</p>
+				</noscript>
+				<div hx-ext="sse" sse-connect="/events">
+					<div id="status" sse-swap="status">
+						@statusSection(page.Status)
+					</div>
+				</div>
+				<section aria-label="추이">
+					<div class="controls">
+						<nav aria-label="기간">
+							for _, link := range page.Ranges {
+								if link.Current {
+									<a href={ templ.URL(link.URL) } aria-current="page">{ link.Label }</a>
+								} else {
+									<a href={ templ.URL(link.URL) }>{ link.Label }</a>
+								}
+							}
+						</nav>
+						if len(page.Disks)+len(page.Networks) > 0 {
+							<form method="get" action="/">
+								<input type="hidden" name="range" value={ page.Range }/>
+								@choiceField("디스크", "disk", page.Disks)
+								@choiceField("네트워크", "net", page.Networks)
+								<button type="submit">적용</button>
+							</form>
+						}
+					</div>
+					<div class="charts">
+						for _, chart := range page.Charts {
+							<figure data-unit={ chart.Unit } data-series={ chart.Series }>
+								<figcaption>{ chart.Title }</figcaption>
+								<div class="plot" aria-hidden="true"></div>
+								<p class="chart-summary"></p>
+								<p class="chart-error"></p>
+							</figure>
+						}
+					</div>
+					if len(page.Disks) == 0 || len(page.Networks) == 0 {
+						<p>디스크·네트워크 차트와 스왑 선은 첫 값이 저장된 뒤 새로고침하면 나옵니다.</p>
+					}
 				</section>
-				<button id="refresh" type="button">지금 갱신</button>
 			</main>
 		</body>
 	</html>
 }
 
-templ statusView(status statusData) {
-	<dl>
-		<dt>서버 시각</dt>
-		<dd id="server-time">{ status.Time }</dd>
-		<dt>가동 시간</dt>
-		<dd id="uptime">{ status.Uptime }</dd>
-	</dl>
+templ choiceField(label, name string, choices []choice) {
+	if len(choices) > 0 {
+		<label>
+			{ label }
+			<select name={ name }>
+				for _, c := range choices {
+					<option value={ c.Value } selected?={ c.Selected }>{ c.Value }</option>
+				}
+			</select>
+		</label>
+	}
+}
+
+// statusSection은 SSE와 수동 갱신이 통째로 바꾸는 영역이다. 초점을 잃지 않도록
+// 조작할 수 있는 요소를 넣지 않는다.
+templ statusSection(s statusView) {
+	<div data-now={ s.Now } data-saved={ s.Saved } data-clock={ s.Clock } data-summary={ s.Summary }>
+		<p class="summary"><strong>{ s.Summary }</strong> <span>{ s.Age }</span></p>
+		<ul class="metrics">
+			for _, m := range s.Metrics {
+				<li>
+					<span class="name">{ m.Name }</span>
+					<span class="value big">{ m.Value }</span>
+					@meter(m)
+					if m.Detail != "" {
+						<span class="value">{ m.Detail }</span>
+					}
+					<span class="state">{ m.State }</span>
+				</li>
+			}
+		</ul>
+		if len(s.Disks) > 0 {
+			<table>
+				<caption>디스크</caption>
+				<thead>
+					<tr><th scope="col">경로</th><th scope="col">사용률</th><th scope="col">사용량</th><th scope="col">상태</th></tr>
+				</thead>
+				<tbody>
+					for _, d := range s.Disks {
+						<tr>
+							<th scope="row">{ d.Name }</th>
+							<td>
+								<span class="value">{ d.Value }</span>
+								@meter(d)
+							</td>
+							<td class="value">{ d.Detail }</td>
+							<td>{ d.State }</td>
+						</tr>
+					}
+				</tbody>
+			</table>
+		}
+		if len(s.Networks) > 0 {
+			<table>
+				<caption>네트워크</caption>
+				<thead>
+					<tr><th scope="col">이름</th><th scope="col">수신</th><th scope="col">송신</th><th scope="col">상태</th></tr>
+				</thead>
+				<tbody>
+					for _, n := range s.Networks {
+						<tr>
+							<th scope="row">{ n.Name }</th>
+							<td class="value">{ n.Value }</td>
+							<td class="value">{ n.Detail }</td>
+							<td>{ n.State }</td>
+						</tr>
+					}
+				</tbody>
+			</table>
+		}
+		<dl>
+			for _, p := range s.Probes {
+				<dt>{ p.Name } 수집</dt>
+				<dd>{ p.State }</dd>
+			}
+			<dt>저장</dt>
+			<dd>{ s.Storage }</dd>
+			<dt>가동 시간</dt>
+			<dd>{ s.Uptime }</dd>
+		</dl>
+	</div>
+}
+
+templ meter(m metricView) {
+	if m.Percent != "" {
+		<meter min="0" max="100" value={ m.Percent } aria-hidden="true"></meter>
+	}
 }

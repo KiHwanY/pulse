@@ -7,7 +7,7 @@ import (
 	"io/fs"
 )
 
-//go:embed static/*.js static/*.css static/*.svg
+//go:embed static/*.js static/*.css static/*.svg static/*.txt
 var files embed.FS
 
 // Static은 static 폴더를 루트로 하는 파일 시스템을 반환한다.

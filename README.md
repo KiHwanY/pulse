@@ -2,7 +2,7 @@
 
 단일 Go 바이너리로 실행하는 경량 셀프호스팅 서버·Docker 모니터링 도구입니다. 실시간 대시보드와 텔레그램 알림을 목표로 개발하고 있습니다.
 
-> **개발 중입니다.** 지금은 서버 한 대의 지표를 수집·저장하고 JSON API로 조회할 수 있습니다. 대시보드 차트와 알림은 아직 없습니다.
+> **개발 중입니다.** 지금은 서버 한 대의 지표를 수집·저장하고 실시간 대시보드로 볼 수 있습니다. 알림은 아직 없습니다.
 
 ## 진행 상황
 
@@ -10,7 +10,7 @@
 | --- | --- | --- |
 | 0. 기반 | 프로젝트 뼈대, HTTP 서버, 설정, 샘플 화면, 저장소 선정 | 완료 |
 | 1. 단일 호스트 수집·저장 | CPU·메모리·디스크·네트워크 수집, 저장, 조회 API | 완료 |
-| 2. 대시보드 | 차트, 실시간 갱신, 기간 선택 | 설계 완료, 구현 예정 |
+| 2. 대시보드 | 차트, 실시간 갱신, 기간 선택 | 완료 |
 | 3. 알림 | 임계값 규칙, 텔레그램 알림·복구 알림 | 예정 |
 | 4. 다중 호스트 | 에이전트 분리, 토큰 인증, 호스트 상태 | 예정 |
 | 5. 컨테이너·보존 | Docker 지표, 다운샘플링 | 예정 |
@@ -21,7 +21,10 @@
 - CPU·메모리·스왑·디스크·네트워크를 10초마다 수집해 파일 하나에 저장하고, 보존 기간(기본 7일)이 지나면 삭제
 - 항목 하나가 실패하거나 멈춰도 나머지는 계속 수집
 - 지표 조회 JSON API
-- `/`: 서버 시각과 가동 시간을 5초마다 갱신하는 샘플 화면
+- `/`: 현재 값과 수집·저장 상태, 최근 1시간·24시간·7일 차트. 새로고침 없이 갱신
+  - 실패하거나 오래된 값은 숨기고 이유를 표시. 데이터가 없는 구간은 차트에서 비워 둠
+  - 차트에는 선택한 디스크와 네트워크를 하나씩 표시. 좁은 화면과 다크 모드 지원
+  - 실시간 연결은 전체 4개까지. 탭을 더 열면 `지금 갱신` 버튼으로 갱신
 - `/healthz`: 상태 확인. 정상이면 200과 `{"status":"ok"}`
 - YAML과 환경변수 설정, 시작 시 검증, 출력에서 토큰 마스킹
 - SIGINT·SIGTERM을 받으면 진행 중인 요청을 마치고 종료
@@ -50,7 +53,7 @@ make build
 | `server.shutdown_timeout` | `PULSE_SHUTDOWN_TIMEOUT` | `10s` | `1s` ~ `60s` |
 | `log.level` | `PULSE_LOG_LEVEL` | `info` | `debug`, `info`, `warn`, `error` |
 | `log.format` | `PULSE_LOG_FORMAT` | `text` | `text`, `json` |
-| `display.timezone` | `PULSE_TIMEZONE` | `Asia/Seoul` | IANA 타임존 이름 |
+| `display.timezone` | `PULSE_TIMEZONE` | `Asia/Seoul` | IANA 타임존 이름 (`Local` 제외) |
 | `collector.interval` | `PULSE_COLLECT_INTERVAL` | `10s` | `5s` ~ `60s` 중 60초를 나누어떨어뜨리는 값 |
 | `collector.host` | `PULSE_HOST_NAME` | 시스템 호스트 이름 | 지표에 붙는 이름 |
 | `storage.path` | `PULSE_STORAGE_PATH` | `data/pulse.db` | 데이터 파일 경로 (실행 폴더 기준) |
@@ -100,7 +103,7 @@ ssh -L 8080:127.0.0.1:8080 user@server
 | `make generate-check` | 생성된 코드가 최신인지 확인 |
 | `make build` | `bin/pulse-server` 빌드 |
 
-기술 스택: Go, [templ](https://templ.guide), [HTMX](https://htmx.org), [bbolt](https://github.com/etcd-io/bbolt), [gopsutil](https://github.com/shirou/gopsutil). 차트는 2단계에서 [uPlot](https://github.com/leeoniya/uPlot)으로 만듭니다.
+기술 스택: Go, [templ](https://templ.guide), [HTMX](https://htmx.org), [bbolt](https://github.com/etcd-io/bbolt), [gopsutil](https://github.com/shirou/gopsutil), [uPlot](https://github.com/leeoniya/uPlot). 포함한 웹 파일의 버전과 라이선스는 [web/static](web/static/README.md)에 있습니다.
 
 ## 문서
 
@@ -108,5 +111,5 @@ ssh -L 8080:127.0.0.1:8080 user@server
 - [저장소 결정](docs/decisions/001-storage.md)
 - [0단계 설계](docs/stages/stage-0.md)와 [QA 보고서](docs/qa/stage-0-report.md)
 - [1단계 설계](docs/stages/stage-1.md)와 [QA 보고서](docs/qa/stage-1-report.md)
-- [2단계 설계](docs/stages/stage-2.md)
+- [2단계 설계](docs/stages/stage-2.md)와 [QA 보고서](docs/qa/stage-2-report.md)
 - [개발 규칙](CLAUDE.md)

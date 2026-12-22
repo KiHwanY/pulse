@@ -27,6 +27,7 @@ type Store interface {
 type StatusData struct {
 	Collectors []collector.ProbeStatus
 	Storage    storage.WriterStatus
+	Latest     storage.Batch // 마지막으로 수집한 값. 없으면 At이 zero
 }
 
 // Deps는 핸들러가 쓰는 의존성이다. 모든 항목이 필수다.
@@ -37,29 +38,37 @@ type Deps struct {
 	Now      func() time.Time // 현재 시각
 	Store    Store
 	Status   func() StatusData
-	Host     string        // 이 서버의 호스트 이름. 조회의 기본값
-	Interval time.Duration // 수집 주기
+	Host     string          // 이 서버의 호스트 이름. 조회의 기본값
+	Interval time.Duration   // 수집 주기
+	Done     <-chan struct{} // 닫히면 실시간 연결을 끝낸다
 }
 
 type handler struct {
 	Deps
 	startedAt time.Time
 	queries   chan struct{} // 동시 조회 수를 제한한다
+	streams   chan struct{} // 실시간 연결 수를 제한한다
 }
 
 // NewHandler는 모든 경로를 등록한 핸들러를 만든다. 가동 시간은 이 호출
 // 시점부터 센다.
 func NewHandler(d Deps) (http.Handler, error) {
 	if d.Logger == nil || d.Static == nil || d.Location == nil || d.Now == nil ||
-		d.Store == nil || d.Status == nil || d.Host == "" || d.Interval <= 0 {
+		d.Store == nil || d.Status == nil || d.Host == "" || d.Interval <= 0 || d.Done == nil {
 		return nil, errors.New("web: all dependencies are required")
 	}
-	h := &handler{Deps: d, startedAt: d.Now(), queries: make(chan struct{}, maxConcurrentQueries)}
+	h := &handler{
+		Deps:      d,
+		startedAt: d.Now(),
+		queries:   make(chan struct{}, maxConcurrentQueries),
+		streams:   make(chan struct{}, maxStreams),
+	}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", h.healthz)
 	mux.HandleFunc("GET /{$}", h.index)
 	mux.HandleFunc("GET /fragments/status", h.statusFragment)
+	mux.HandleFunc("GET /events", h.events)
 	mux.HandleFunc("GET /api/v1/query", h.limitQueries(h.apiQuery))
 	mux.HandleFunc("GET /api/v1/series", h.limitQueries(h.apiSeries))
 	mux.HandleFunc("GET /api/v1/status", h.apiStatus)
@@ -92,26 +101,8 @@ func (h *handler) healthz(w http.ResponseWriter, r *http.Request) {
 	h.write(w, r, []byte(`{"status":"ok"}`))
 }
 
-func (h *handler) index(w http.ResponseWriter, r *http.Request) {
-	h.render(w, r, indexPage(h.status())) //nolint:contextcheck // templ 컴포넌트는 ctx를 Render에서 받는다
-}
-
 func (h *handler) statusFragment(w http.ResponseWriter, r *http.Request) {
-	h.render(w, r, statusView(h.status()))
-}
-
-// statusData는 상태 영역에 표시할 값이다.
-type statusData struct {
-	Time   string
-	Uptime string
-}
-
-func (h *handler) status() statusData {
-	now := h.Now()
-	return statusData{
-		Time:   now.In(h.Location).Format("2006-01-02 15:04:05 MST"),
-		Uptime: now.Sub(h.startedAt).Truncate(time.Second).String(),
-	}
+	h.render(w, r, statusSection(h.statusView())) //nolint:contextcheck // templ 컴포넌트는 ctx를 Render에서 받는다
 }
 
 // render는 버퍼에 먼저 그린다. 중간에 실패해도 반쪽짜리 화면 대신 500을

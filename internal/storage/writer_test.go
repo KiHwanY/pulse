@@ -241,3 +241,29 @@ func TestWriterDelaysRetentionUntilClockIsTrusted(t *testing.T) {
 		}
 	})
 }
+
+func TestWriterRemembersLatestBatch(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		store := &fakeStore{}
+		store.set(errors.New("broken"), nil)
+		w, stop := startWriter(t, store)
+		if b, ok := w.Latest(); ok || !b.At.IsZero() {
+			t.Errorf("latest before the first batch = %+v, %v", b, ok)
+		}
+		for i := 1; i <= 2; i++ { // 저장이 실패해도 갱신된다
+			w.Enqueue(cpuBatch(at(0, 0, i), float64(i)))
+			synctest.Wait()
+			if b, ok := w.Latest(); !ok || !b.At.Equal(at(0, 0, i)) || b.Samples[0].Value != float64(i) {
+				t.Errorf("latest = %+v, %v", b, ok)
+			}
+		}
+		w.Enqueue(Batch{At: at(0, 0, 9)}) // 받아들이지 않은 배치는 남기지 않는다
+		if b, _ := w.Latest(); !b.At.Equal(at(0, 0, 2)) {
+			t.Errorf("latest = %+v after a rejected batch", b)
+		}
+		store.set(nil, nil)
+		if err := stop(); err != nil {
+			t.Errorf("Run: %v", err)
+		}
+	})
+}
