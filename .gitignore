@@ -1,0 +1,17 @@
+# 빌드 산출물과 로컬 도구
+/bin/
+/.tools/
+
+# 비밀값과 로컬 설정
+.env
+/pulse.yaml
+
+# 실행 데이터
+/data/
+
+# 로컬 작업 기록
+/WORK_LOG.md
+
+# OS·편집기
+.DS_Store
+.claude/settings.local.json
