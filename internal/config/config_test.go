@@ -1,0 +1,236 @@
+package config
+
+import (
+	"encoding/json"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func envFrom(values map[string]string) LookupEnv {
+	return func(key string) (string, bool) {
+		value, ok := values[key]
+		return value, ok
+	}
+}
+
+func writeConfig(t *testing.T, content string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "pulse.yaml")
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	return path
+}
+
+const fullYAML = `
+server:
+  listen: 127.0.0.1:9000
+  shutdown_timeout: 20s
+log:
+  level: warn
+  format: json
+display:
+  timezone: UTC
+`
+
+func TestLoadPrecedence(t *testing.T) {
+	type want struct {
+		listen   string
+		timeout  time.Duration
+		level    string
+		format   string
+		timezone string
+	}
+	defaults := want{"127.0.0.1:8080", 10 * time.Second, "info", "text", "Asia/Seoul"}
+	fromYAML := want{"127.0.0.1:9000", 20 * time.Second, "warn", "json", "UTC"}
+
+	tests := []struct {
+		name string
+		yaml *string
+		env  map[string]string
+		want want
+	}{
+		{"defaults", nil, nil, defaults},
+		{"empty file", ptr(""), nil, defaults},
+		{"comments only", ptr("# nothing\n"), nil, defaults},
+		{"empty section", ptr("server:\n"), nil, defaults},
+		{"yaml overrides defaults", ptr(fullYAML), nil, fromYAML},
+		{"env overrides yaml", ptr(fullYAML), map[string]string{
+			envListen: "[::1]:7000", envShutdownTimeout: "1s", envLogLevel: "debug",
+			envLogFormat: "text", envTimezone: "America/New_York",
+		}, want{"[::1]:7000", time.Second, "debug", "text", "America/New_York"}},
+		{"empty env is ignored", ptr(fullYAML), map[string]string{
+			envListen: "", envShutdownTimeout: "", envLogLevel: "", envLogFormat: "", envTimezone: "",
+		}, fromYAML},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			path := ""
+			if tt.yaml != nil {
+				path = writeConfig(t, *tt.yaml)
+			}
+			cfg, err := Load(path, envFrom(tt.env))
+			if err != nil {
+				t.Fatalf("Load: %v", err)
+			}
+			got := want{cfg.Server.Listen, cfg.Server.ShutdownTimeout, cfg.Log.Level, cfg.Log.Format, cfg.Display.Timezone}
+			if got != tt.want {
+				t.Errorf("got %+v, want %+v", got, tt.want)
+			}
+			if cfg.Display.Location == nil || cfg.Display.Location.String() != tt.want.timezone {
+				t.Errorf("Location = %v, want %s", cfg.Display.Location, tt.want.timezone)
+			}
+		})
+	}
+}
+
+func ptr(s string) *string { return &s }
+
+func TestLoadSecretsFromEnv(t *testing.T) {
+	cfg, err := Load("", envFrom(map[string]string{envTelegramBotToken: "bot", envAgentToken: "agent"}))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Telegram.BotToken.Reveal() != "bot" || cfg.Agent.Token.Reveal() != "agent" {
+		t.Error("tokens were not read from the environment")
+	}
+}
+
+func TestLoadRejectsInvalidValues(t *testing.T) {
+	tests := []struct {
+		name, env, value, wantKey string
+	}{
+		{"listen all interfaces", envListen, "0.0.0.0:8080", "server.listen"},
+		{"listen all ipv6", envListen, "[::]:8080", "server.listen"},
+		{"listen private address", envListen, "192.168.0.10:8080", "server.listen"},
+		{"listen empty host", envListen, ":8080", "server.listen"},
+		{"listen hostname", envListen, "example.com:8080", "server.listen"},
+		{"listen without port", envListen, "127.0.0.1", "server.listen"},
+		{"listen bad port", envListen, "127.0.0.1:70000", "server.listen"},
+		{"timeout too short", envShutdownTimeout, "999ms", "server.shutdown_timeout"},
+		{"timeout too long", envShutdownTimeout, "61s", "server.shutdown_timeout"},
+		{"timeout without unit", envShutdownTimeout, "10", "server.shutdown_timeout"},
+		{"log level", envLogLevel, "verbose", "log.level"},
+		{"log format", envLogFormat, "xml", "log.format"},
+		{"timezone", envTimezone, "Asia/Nowhere", "display.timezone"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := Load("", envFrom(map[string]string{tt.env: tt.value}))
+			if err == nil {
+				t.Fatal("Load succeeded, want an error")
+			}
+			if !strings.Contains(err.Error(), tt.wantKey) {
+				t.Errorf("error %q does not name %s", err, tt.wantKey)
+			}
+		})
+	}
+}
+
+func TestLoadReportsAllErrorsWithoutValues(t *testing.T) {
+	_, err := Load("", envFrom(map[string]string{
+		envListen: testToken, envShutdownTimeout: testToken, envLogLevel: testToken,
+		envLogFormat: testToken, envTimezone: testToken,
+	}))
+	if err == nil {
+		t.Fatal("Load succeeded, want an error")
+	}
+	for _, key := range []string{"server.listen", "server.shutdown_timeout", "log.level", "log.format", "display.timezone"} {
+		if !strings.Contains(err.Error(), key) {
+			t.Errorf("error does not mention %s: %v", key, err)
+		}
+	}
+	if strings.Contains(err.Error(), testToken) {
+		t.Errorf("error contains the invalid value: %v", err)
+	}
+}
+
+func TestLoadRejectsBadYAMLWithoutLeakingValues(t *testing.T) {
+	tests := []struct {
+		name, yaml, wantText string
+	}{
+		{"typo", "server:\n  lisen: x\n", `line 2: unknown key "lisen"`},
+		{"token in yaml", "telegram:\n  bot_token: " + testToken + "\n", `unknown key "telegram"`},
+		{"scalar section", "server: " + testToken + "\n", "line 1"},
+		{"scalar document", testToken + "\n", "line 1"},
+		{"list value", "server:\n  listen: [" + testToken + "]\n", "line 2"},
+		{"syntax", "a: b: " + testToken + "\n", "invalid yaml syntax"},
+		{"unknown anchor", "server: *" + testToken + "\n", "invalid yaml syntax"},
+		{"duplicate key", "server:\nserver:\n", "line 2"},
+		{"two documents", "server:\n---\nlog:\n", "exactly one"},
+		{"empty listen", "server:\n  listen: \"\"\n", "server.listen"},
+		{"empty timezone", "display:\n  timezone: \"\"\n", "display.timezone"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := Load(writeConfig(t, tt.yaml), envFrom(nil))
+			if err == nil {
+				t.Fatal("Load succeeded, want an error")
+			}
+			if !strings.Contains(err.Error(), tt.wantText) {
+				t.Errorf("error %q does not contain %q", err, tt.wantText)
+			}
+			if strings.Contains(err.Error(), testToken) {
+				t.Errorf("error leaks a file value: %v", err)
+			}
+		})
+	}
+}
+
+func TestResolvePath(t *testing.T) {
+	t.Chdir(t.TempDir())
+	env := envFrom(map[string]string{envConfig: "from-env.yaml"})
+
+	check := func(name, flag string, lookup LookupEnv, want string) {
+		t.Helper()
+		got, err := ResolvePath(flag, lookup)
+		if err != nil || got != want {
+			t.Errorf("%s: got %q, %v; want %q", name, got, err, want)
+		}
+	}
+	check("flag wins", "from-flag.yaml", env, "from-flag.yaml")
+	check("env next", "", env, "from-env.yaml")
+	check("no default file", "", envFrom(nil), "")
+
+	if err := os.WriteFile(defaultPath, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	check("default file", "", envFrom(nil), defaultPath)
+
+	if _, err := Load("missing.yaml", envFrom(nil)); err == nil {
+		t.Error("Load succeeded for a missing explicit file")
+	}
+}
+
+func TestExampleFileMatchesDefaults(t *testing.T) {
+	fromExample, err := Load(filepath.Join("..", "..", "pulse.example.yaml"), envFrom(nil))
+	if err != nil {
+		t.Fatalf("load example: %v", err)
+	}
+	defaults, err := Load("", envFrom(nil))
+	if err != nil {
+		t.Fatalf("load defaults: %v", err)
+	}
+	a, errA := json.Marshal(fromExample)
+	b, errB := json.Marshal(defaults)
+	if errA != nil || errB != nil {
+		t.Fatalf("marshal: %v, %v", errA, errB)
+	}
+	if string(a) != string(b) {
+		t.Errorf("example = %s\ndefaults = %s", a, b)
+	}
+}
+
+func TestSlogLevel(t *testing.T) {
+	for level, want := range map[string]slog.Level{
+		"debug": slog.LevelDebug, "info": slog.LevelInfo, "warn": slog.LevelWarn, "error": slog.LevelError,
+	} {
+		if got := (LogConfig{Level: level}).SlogLevel(); got != want {
+			t.Errorf("SlogLevel(%s) = %v, want %v", level, got, want)
+		}
+	}
+}

@@ -64,7 +64,7 @@ deploy/                systemd 유닛, Dockerfile
 
 - 에러는 반드시 처리하거나 `%w` 로 감싸서 반환한다. 무시 금지.
 - 모든 I/O·외부 호출에 `context` 와 타임아웃을 둔다.
-- 전역 변수 금지. 의존성은 주입한다.
+- 전역 변수 금지. 의존성은 주입한다. 유일한 예외는 `go:embed` 변수다(문법상 패키지 수준에만 선언 가능). 비공개로 두고 함수로만 노출한다.
 - 저장소는 인터페이스로 추상화한다.
 - 고루틴은 종료 경로(ctx 취소)가 반드시 있어야 한다.
 - 로그는 `log/slog` 구조화 로그를 쓴다.
@@ -80,19 +80,20 @@ deploy/                systemd 유닛, Dockerfile
 ## 보안 규칙
 
 - 텔레그램 봇 토큰·에이전트 인증 토큰은 환경변수 또는 `.env` 로만 받는다. 코드·로그·커밋에 넣지 않으며, 로그 출력 시 마스킹한다.
+- 서버는 `.env` 를 직접 읽지 않는다. 개발에서는 `make dev` 가, 운영에서는 systemd `EnvironmentFile` 이 환경변수로 넣는다.
 - 대시보드는 기본 `127.0.0.1` 에 바인딩한다. 외부 공개 시 인증(기본 인증 또는 토큰) 필수.
 - 에이전트 → 서버 통신은 공유 토큰 인증 필수, 프로덕션은 TLS 권장.
 - Docker 소켓은 읽기 전용 용도로만 사용한다. 컨테이너 조작 기능 금지.
 
 ## 자주 쓰는 명령
 
-아래 `make` 타깃은 0단계 T1에서 만든다.
-
 ```bash
-make dev                      # 개발 실행
+make tools                    # golangci-lint를 .tools/ 에 설치 (최초 1회)
+make dev                      # .env를 불러와 개발 실행
 make test                     # 테스트
 make lint                     # golangci-lint + go vet
 make build                    # 단일 바이너리 빌드
-templ generate                # templ → Go 코드 생성
+make generate                 # templ → Go 코드 생성 (templ 버전은 go.mod로 고정)
+make generate-check           # 생성 코드가 최신인지 확인
 go run ./cmd/pulse-server     # 서버 직접 실행
 ```

@@ -1,6 +1,6 @@
 # Stage 0: 기반
 
-> 상태: architect 보완 완료, **사용자 승인 대기** (2026-12-22). 승인 전에는 구현하지 않는다.
+> 상태: **사용자 승인** (2026-12-22), T1~T4 구현 완료. 저장소 최종 선택(T5, AC5)은 1단계 시작 전에 확정한다.
 
 ## 1. 목표
 
@@ -47,7 +47,7 @@ internal/storage/doc.go      패키지 설명만 (1단계)
 internal/alert/doc.go        패키지 설명만 (3단계)
 internal/notify/doc.go       패키지 설명만 (3단계)
 web/embed.go                 package assets, static/ 을 embed
-web/static/                  htmx.min.js, app.css
+web/static/                  htmx.min.js, app.css, favicon.svg
 deploy/.gitkeep              6단계에서 작성
 Makefile, .golangci.yml, .gitignore, .env.example, pulse.example.yaml
 ```
