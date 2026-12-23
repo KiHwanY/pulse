@@ -26,7 +26,7 @@
 | 차트 | uPlot (정적 파일로 바이너리에 embed) |
 | 지표 수집 | gopsutil (호스트), Docker Engine API (컨테이너) |
 | 알림 | Telegram Bot API (`net/http` 로 직접 호출) |
-| 설정 | YAML 파일 + 환경변수 덮어쓰기 |
+| 설정 | 서버는 YAML 파일 + 환경변수 덮어쓰기, 에이전트는 환경변수만 |
 | 테스트·린트 | `go test` (테이블 기반 테스트), golangci-lint, `go vet` |
 | 빌드 | Makefile, 정적 파일은 `embed` 로 바이너리에 포함 |
 | 저장소 | bbolt + 자체 시계열 계층 (`docs/decisions/001-storage.md`) |
@@ -45,7 +45,14 @@ internal/
   alert/               규칙 평가, 알림 상태 머신
   notify/              텔레그램 발송
   web/                 핸들러, templ 컴포넌트
-  config/              설정 로드·검증·마스킹
+  config/              서버 설정 로드·검증
+  agent/               에이전트의 버퍼, 전송, 설정
+  report/              에이전트와 서버가 함께 쓰는 전송 형식과 검증
+  ingest/              에이전트 수신 전용 서버 (web을 import하지 않는다)
+  hosts/               호스트별 최근 값과 상태
+  metric/              지표 배치 등 공용 타입
+  setting/             공용 설정 타입과 검증, 마스킹
+  outbound/            밖으로 나가는 HTTP 클라이언트와 오류 분류
 web/static/            uPlot, CSS (embed 대상)
 docs/                  architecture.md, stages/, decisions/, qa/
 deploy/                systemd 유닛, Dockerfile
@@ -92,7 +99,7 @@ make tools                    # golangci-lint를 .tools/ 에 설치 (최초 1회
 make dev                      # .env를 불러와 개발 실행
 make test                     # 테스트
 make lint                     # golangci-lint + go vet
-make build                    # 단일 바이너리 빌드
+make build                    # 서버와 에이전트 바이너리 빌드
 make generate                 # templ → Go 코드 생성 (templ 버전은 go.mod로 고정)
 make generate-check           # 생성 코드가 최신인지 확인
 go run ./cmd/pulse-server     # 서버 직접 실행
