@@ -13,12 +13,15 @@ import (
 	"os"
 	"os/signal"
 	"runtime/debug"
+	"strings"
 	"syscall"
 	"time"
 	_ "time/tzdata" // 타임존 데이터가 없는 서버에서도 동작하게 한다
 
+	"github.com/KiHwanY/pulse/internal/alert"
 	"github.com/KiHwanY/pulse/internal/collector"
 	"github.com/KiHwanY/pulse/internal/config"
+	"github.com/KiHwanY/pulse/internal/notify"
 	"github.com/KiHwanY/pulse/internal/storage"
 	"github.com/KiHwanY/pulse/internal/web"
 	assets "github.com/KiHwanY/pulse/web"
@@ -72,6 +75,7 @@ func run(ctx context.Context, args []string, lookup config.LookupEnv, stdout, st
 	flags.SetOutput(io.Discard) // 에러는 main에서 한 번만 출력한다
 	configPath := flags.String("config", "", "설정 파일 경로 (기본: PULSE_CONFIG, 없으면 ./pulse.yaml)")
 	printConfig := flags.Bool("print-config", false, "비밀값을 가린 최종 설정을 JSON으로 출력하고 종료")
+	testTelegram := flags.Bool("test-telegram", false, "텔레그램으로 시험 메시지 하나를 보내고 종료")
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			flags.SetOutput(stdout)
@@ -102,9 +106,36 @@ func run(ctx context.Context, args []string, lookup config.LookupEnv, stdout, st
 		return nil
 	}
 
+	if *testTelegram {
+		return sendTest(ctx, cfg, stdout)
+	}
+
 	logger := newLogger(cfg.Log, stderr)
 	logger.Debug("configuration loaded", slog.String("path", path), slog.Any("config", cfg))
 	return serve(ctx, cfg, logger)
+}
+
+// sendTest는 토큰과 대화 ID가 맞는지 확인한다. 데이터베이스와 포트는 열지
+// 않는다.
+func sendTest(ctx context.Context, cfg config.Config, stdout io.Writer) error {
+	if missing := cfg.Telegram.Missing(); len(missing) > 0 {
+		return configError{fmt.Errorf("telegram is not configured, set %s", strings.Join(missing, " and "))}
+	}
+	host, err := hostName(cfg.Collector.Host)
+	if err != nil {
+		return configError{err}
+	}
+	if err := newTelegram(cfg.Telegram).Send(ctx, "[시험] "+host+" · Pulse 알림을 받을 수 있습니다"); err != nil {
+		return err
+	}
+	if _, err := fmt.Fprintln(stdout, "test message sent"); err != nil {
+		return fmt.Errorf("print result: %w", err)
+	}
+	return nil
+}
+
+func newTelegram(cfg config.TelegramConfig) *notify.Telegram {
+	return notify.NewTelegram(cfg.APIURL, cfg.BotToken, cfg.ChatID)
 }
 
 // closeTimeout은 저장 마무리와 데이터베이스 닫기를 각각 기다리는 시간이다.
@@ -128,7 +159,12 @@ func serve(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 	}
 	warnLoosePermissions(cfg.Storage.Path, logger)
 
-	pipeline, err := newPipeline(cfg, host, store, logger)
+	alertState, err := store.AlertState(ctx)
+	if err != nil {
+		logger.Warn("read alert state failed, starting empty", slog.Any("error", err))
+	}
+
+	pipeline, err := newPipeline(cfg, host, store, alertState, logger)
 	if err != nil {
 		return errors.Join(err, store.Close())
 	}
@@ -194,14 +230,15 @@ func warnLoosePermissions(path string, logger *slog.Logger) {
 	}
 }
 
-// pipeline은 수집에서 저장까지의 흐름이다.
+// pipeline은 수집에서 저장과 알림까지의 흐름이다.
 type pipeline struct {
 	store     storage.Store
 	writer    *storage.Writer
 	collector *collector.Collector
+	alerts    *alert.Manager
 }
 
-func newPipeline(cfg config.Config, host string, store storage.Store, logger *slog.Logger) (*pipeline, error) {
+func newPipeline(cfg config.Config, host string, store storage.Store, alertState []byte, logger *slog.Logger) (*pipeline, error) {
 	started := time.Now()
 	read := func() (time.Time, time.Duration) {
 		now := time.Now()
@@ -222,22 +259,58 @@ func newPipeline(cfg config.Config, host string, store storage.Store, logger *sl
 	if err != nil {
 		return nil, err
 	}
-	return &pipeline{store: store, writer: writer, collector: c}, nil
+	p := &pipeline{store: store, writer: writer, collector: c}
+
+	options := alert.Options{
+		Host:     host,
+		Interval: cfg.Collector.Interval,
+		Rules:    cfg.Alerts.Rules,
+		Location: cfg.Display.Location,
+		Input:    p.alertInput,
+		Read:     read,
+		Missing:  cfg.Telegram.Missing(),
+		Saved:    alertState,
+		Save:     writer.SaveAlerts,
+		Logger:   logger,
+	}
+	if len(options.Missing) == 0 {
+		options.Sender = newTelegram(cfg.Telegram)
+		if cfg.Telegram.APIURL != config.DefaultTelegramAPIURL {
+			logger.Warn("telegram alerts go to a test server on this computer")
+		}
+	} else {
+		logger.Warn("telegram alerts are off", slog.String("missing", strings.Join(options.Missing, ", ")))
+	}
+	if p.alerts, err = alert.New(options); err != nil {
+		return nil, err
+	}
+	return p, nil
+}
+
+func (p *pipeline) alertInput() alert.Input {
+	latest, _ := p.writer.Latest() // 없으면 시각이 zero다
+	return alert.Input{Collectors: p.collector.Status(), Storage: p.writer.Status(), Latest: latest}
 }
 
 func (p *pipeline) status() web.StatusData {
-	latest, _ := p.writer.Latest() // 없으면 시각이 zero다
-	return web.StatusData{Collectors: p.collector.Status(), Storage: p.writer.Status(), Latest: latest}
+	in := p.alertInput()
+	return web.StatusData{Collectors: in.Collectors, Storage: in.Storage, Latest: in.Latest, Alerts: p.alerts.Status()}
 }
 
-// start는 수집과 저장을 시작한다. ctx가 취소되면 수집이 먼저 끝나고, 그 뒤에
-// 남은 배치를 저장한다. stop은 저장이 끝나기를 기다려 데이터베이스를 닫는다.
+// start는 수집, 알림, 저장을 시작한다. ctx가 취소되면 수집과 알림이 먼저
+// 끝나고, 그 뒤에 남은 배치와 알림 상태를 저장한다. stop은 저장이 끝나기를 기다려 데이터베이스를 닫는다.
 func (p *pipeline) start(ctx context.Context) (stop func() error) {
 	collectCtx, stopCollecting := context.WithCancel(ctx)
 	writeCtx, stopWriting := context.WithCancel(context.WithoutCancel(ctx))
 	collected, written := make(chan error, 1), make(chan error, 1)
+	alerted := make(chan struct{})
+	go func() {
+		defer close(alerted)
+		p.alerts.Run(collectCtx)
+	}()
 	go func() {
 		collected <- p.collector.Run(collectCtx)
+		<-alerted
 		stopWriting()
 	}()
 	go func() { written <- p.writer.Run(writeCtx) }()

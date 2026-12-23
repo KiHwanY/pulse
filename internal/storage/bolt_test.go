@@ -421,6 +421,40 @@ func TestOpenBolt(t *testing.T) {
 	})
 }
 
+func TestAlertState(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "pulse.db")
+	b := openTest(t, path)
+	if state, err := b.AlertState(t.Context()); state != nil || err != nil {
+		t.Errorf("new database: %q, %v", state, err)
+	}
+	mustAppend(t, b, cpuBatch(at(0, 0, 0), 1))
+	for _, want := range []string{"first", "second"} {
+		if err := b.PutAlertState(t.Context(), []byte(want)); err != nil {
+			t.Fatal(err)
+		}
+		if state, err := b.AlertState(t.Context()); string(state) != want || err != nil {
+			t.Errorf("got %q, %v; want %q", state, err, want)
+		}
+	}
+	wantValues(t, b, values(t, b, at(0, 0, 0), at(1, 0, 0))...)
+	if err := b.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// 버킷이 하나 늘어도 형식 버전은 그대로라 다시 열 수 있다.
+	b = openTest(t, path)
+	if state, err := b.AlertState(t.Context()); string(state) != "second" || err != nil {
+		t.Errorf("after reopen: %q, %v", state, err)
+	}
+	cancelled, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := b.AlertState(cancelled); err == nil {
+		t.Error("AlertState ignored a cancelled context")
+	}
+	if err := b.PutAlertState(cancelled, nil); err == nil {
+		t.Error("PutAlertState ignored a cancelled context")
+	}
+}
+
 func TestDecodeRejectsCorruptValues(t *testing.T) {
 	if _, err := decodeRecent(make([]byte, 13)); !errors.Is(err, errCorrupt) {
 		t.Errorf("recent: %v", err)

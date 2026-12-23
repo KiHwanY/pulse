@@ -14,3 +14,25 @@ collector:
 storage:
   path: data/pulse.db # 상대 경로는 실행 폴더 기준
   retention: 168h # 24h ~ 336h. 지난 데이터는 삭제되며 복구할 수 없다
+alerts:
+  # 이 목록을 적으면 기본 규칙(아래 3개)을 대신한다. []면 임계값 알림이 없다.
+  # 수집과 저장의 실패는 규칙과 관계없이 5분 이어지면 알린다. 규칙은 최대 20개다.
+  rules:
+    - name: CPU 사용률
+      metric: cpu.usage_percent # /api/v1/series 에 나오는 지표 이름
+      when: above # above(이상), below(이하)
+      threshold: 90 # 지표의 단위 그대로 (%, 바이트, 바이트/초)
+      for: 10m # 이만큼 이어져야 경고와 복구를 알린다. 수집 주기 ~ 24h
+      cooldown: 4h # 계속되면 이 간격으로 다시 알린다. 1m ~ 168h
+    - name: 메모리 사용률
+      metric: mem.used_percent
+      when: above
+      threshold: 90
+      for: 10m
+      cooldown: 4h
+    - name: 디스크 사용률
+      metric: disk.used_percent # label을 적지 않으면 모든 마운트에 적용
+      when: above
+      threshold: 90
+      for: 5m
+      cooldown: 4h

@@ -9,6 +9,7 @@
   --line-1: #0b57b7;
   --line-2: #b3440a;
   --grid: #dfe3e8;
+  --alert: #b3261e;
   font-family: system-ui, sans-serif;
   line-height: 1.5;
 }
@@ -24,6 +25,7 @@
     --line-1: #6ea8ff;
     --line-2: #ffa066;
     --grid: #2d343a;
+    --alert: #ff8a80;
   }
 }
 
@@ -97,6 +99,20 @@ select {
 .notice {
   padding: 0.5rem 1rem;
   border: 2px solid var(--border);
+}
+
+.alerts {
+  margin: 1rem 0;
+  padding: 0.5rem 1rem;
+  border: 1px solid var(--border);
+  border-left: 0.4rem solid var(--alert);
+  border-radius: 0.5rem;
+  list-style: none;
+  overflow-wrap: anywhere;
+}
+
+.alerts li + li {
+  margin-top: 0.4rem;
 }
 
 .metrics {
@@ -190,7 +206,8 @@ dd {
 }
 
 .outdated .value,
-.outdated .summary strong {
+.outdated .summary strong,
+.outdated .alerts li {
   text-decoration: line-through;
 }
 

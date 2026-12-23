@@ -5,11 +5,16 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -259,6 +264,106 @@ func TestShutdownEndsLiveConnections(t *testing.T) {
 	logs := stop()
 	if took := time.Since(began); took > 2*time.Second || !strings.Contains(logs, "http server stopped") {
 		t.Errorf("shutdown took %s: %s", took, logs)
+	}
+}
+
+// telegramServer는 받은 메시지를 기억하고 status로 답한다.
+func telegramServer(t *testing.T, status int) (url string, texts func() []string) {
+	t.Helper()
+	var mu sync.Mutex
+	var got []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var message struct{ Text string }
+		err := json.NewDecoder(r.Body).Decode(&message)
+		mu.Lock()
+		got = append(got, message.Text)
+		mu.Unlock()
+		w.WriteHeader(status)
+		if _, writeErr := io.WriteString(w, `{"ok":true}`); err != nil || writeErr != nil {
+			t.Errorf("mock: %v, %v", err, writeErr)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return srv.URL, func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return slices.Clone(got)
+	}
+}
+
+func TestAlertsSurviveRestart(t *testing.T) {
+	t.Chdir(t.TempDir())
+	url, texts := telegramServer(t, http.StatusOK)
+	env := map[string]string{
+		"PULSE_COLLECT_INTERVAL": "5s", "PULSE_HOST_NAME": "test-host", "PULSE_CONFIG": "pulse.yaml",
+		"PULSE_TELEGRAM_BOT_TOKEN": testToken, "PULSE_TELEGRAM_CHAT_ID": "1001", "PULSE_TELEGRAM_API_URL": url,
+	}
+	writeRule := func(threshold int) {
+		rule := fmt.Sprintf("alerts:\n  rules:\n    - {name: 시험, metric: mem.used_percent, threshold: %d, for: 5s}\n", threshold)
+		if err := os.WriteFile("pulse.yaml", []byte(rule), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	waitFor := func(n int) {
+		t.Helper()
+		for deadline := time.Now().Add(20 * time.Second); len(texts()) < n; time.Sleep(50 * time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatalf("got %q, want %d messages", texts(), n)
+			}
+		}
+	}
+
+	writeRule(0)
+	_, stop := startServer(t, env)
+	waitFor(1)
+	logs := stop()
+	writeRule(100)
+	_, stop = startServer(t, env)
+	waitFor(2)
+	logs += stop()
+
+	got := texts()
+	if len(got) != 2 || !strings.HasPrefix(got[0], "[경고] test-host · 시험\n현재 ") || !strings.HasPrefix(got[1], "[복구] test-host · 시험\n") {
+		t.Errorf("messages = %q", got)
+	}
+	if strings.Contains(logs, testToken) || !strings.Contains(logs, "test server on this computer") {
+		t.Errorf("logs = %s", logs)
+	}
+}
+
+func TestTestTelegramFlag(t *testing.T) {
+	t.Chdir(t.TempDir())
+	good, texts := telegramServer(t, http.StatusOK)
+	bad, _ := telegramServer(t, http.StatusUnauthorized)
+	for _, tt := range []struct {
+		name, url, chat string
+		wantCode        int
+		wantText        string
+	}{
+		{"sent", good, "1001", exitOK, "sent"},
+		{"rejected", bad, "1001", exitError, "auth"},
+		{"no chat id", good, "", exitConfig, "PULSE_TELEGRAM_CHAT_ID"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var stdout bytes.Buffer
+			err := run(t.Context(), []string{"-test-telegram"}, envFrom(map[string]string{
+				"PULSE_TELEGRAM_BOT_TOKEN": testToken, "PULSE_TELEGRAM_CHAT_ID": tt.chat,
+				"PULSE_TELEGRAM_API_URL": tt.url, "PULSE_HOST_NAME": "test-host",
+			}), &stdout, io.Discard)
+			text := stdout.String()
+			if err != nil {
+				text += err.Error()
+			}
+			if exitCode(err) != tt.wantCode || !strings.Contains(text, tt.wantText) || strings.Contains(text, testToken) {
+				t.Errorf("exit code %d, output %q", exitCode(err), text)
+			}
+		})
+	}
+	if got := texts(); len(got) != 1 || !strings.HasPrefix(got[0], "[시험] test-host") {
+		t.Errorf("messages = %q", got)
+	}
+	if _, err := os.Stat("data"); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("database folder: %v", err)
 	}
 }
 

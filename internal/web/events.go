@@ -90,7 +90,9 @@ func statusChanged(a, b StatusData) bool {
 		a.Storage.State != b.Storage.State || a.Storage.Reason != b.Storage.Reason ||
 		!slices.EqualFunc(a.Collectors, b.Collectors, func(x, y collector.ProbeStatus) bool {
 			return x.Name == y.Name && x.State == y.State && x.Reason == y.Reason
-		})
+		}) ||
+		!slices.Equal(a.Alerts.Active, b.Alerts.Active) || !slices.Equal(a.Alerts.NoValue, b.Alerts.NoValue) ||
+		a.Alerts.Delivery != b.Alerts.Delivery
 }
 
 // statusEvent는 HTML을 이벤트 하나로 만든다. 디스크 경로에 줄바꿈이 있을 수

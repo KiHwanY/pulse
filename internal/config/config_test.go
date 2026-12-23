@@ -2,12 +2,17 @@ package config
 
 import (
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/KiHwanY/pulse/internal/alert"
+	"github.com/KiHwanY/pulse/internal/collector"
 )
 
 func envFrom(values map[string]string) LookupEnv {
@@ -157,6 +162,17 @@ func TestLoadRejectsInvalidValues(t *testing.T) {
 		{"retention too short", envStorageRetention, "23h", "storage.retention"},
 		{"retention too long", envStorageRetention, "337h", "storage.retention"},
 		{"retention fraction", envStorageRetention, "24h30m", "storage.retention"},
+		{"bot token with slash", envTelegramBotToken, "1:a/b", "telegram.bot_token"},
+		{"chat id zero", envTelegramChatID, "0", "telegram.chat_id"},
+		{"chat id text", envTelegramChatID, "team", "telegram.chat_id"},
+		{"chat id empty name", envTelegramChatID, "@", "telegram.chat_id"},
+		{"chat id too large", envTelegramChatID, "9223372036854775808", "telegram.chat_id"},
+		{"api url elsewhere", envTelegramAPIURL, "https://example.com", "telegram.api_url"},
+		{"api url hostname", envTelegramAPIURL, "http://localhost:1", "telegram.api_url"},
+		{"api url private address", envTelegramAPIURL, "http://192.168.0.1:1", "telegram.api_url"},
+		{"api url with path", envTelegramAPIURL, "http://127.0.0.1:1/", "telegram.api_url"},
+		{"api url with user", envTelegramAPIURL, "http://a@127.0.0.1:1", "telegram.api_url"},
+		{"api url without port", envTelegramAPIURL, "http://127.0.0.1", "telegram.api_url"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -219,6 +235,83 @@ func TestLoadRejectsBadYAMLWithoutLeakingValues(t *testing.T) {
 				t.Errorf("error leaks a file value: %v", err)
 			}
 		})
+	}
+}
+
+func TestLoadRules(t *testing.T) {
+	full := `alerts:
+  rules:
+    - {name: a, metric: disk.used_percent, label: /data, when: below, threshold: 5.5, for: 1m, cooldown: 2h}
+    - {name: b, metric: net.rx_bytes_per_second, threshold: 1e6}
+`
+	for yaml, want := range map[string][]alert.Rule{
+		"":                       alert.DefaultRules(),
+		"alerts:\n":              alert.DefaultRules(),
+		"alerts:\n  rules:\n":    alert.DefaultRules(),
+		"alerts:\n  rules: []\n": {},
+		full: {
+			{Name: "a", Metric: collector.MetricDiskPercent, Label: "/data", When: alert.Below, Threshold: 5.5, For: time.Minute, Cooldown: 2 * time.Hour},
+			{Name: "b", Metric: collector.MetricNetReceive, When: alert.Above, Threshold: 1e6, For: alert.DefaultFor, Cooldown: alert.DefaultCooldown},
+		},
+	} {
+		cfg, err := Load(writeConfig(t, yaml), envFrom(nil))
+		if err != nil || !slices.Equal(cfg.Alerts.Rules, want) {
+			t.Errorf("%q: rules = %+v, %v", yaml, cfg.Alerts.Rules, err)
+		}
+	}
+}
+
+func TestLoadRejectsInvalidRules(t *testing.T) {
+	valid := "{name: ok, metric: cpu.usage_percent, threshold: 90}"
+	tests := []struct {
+		name, rule, wantText string
+	}{
+		{"no threshold", "{name: a, metric: cpu.usage_percent}", "alerts.rules[1].threshold"},
+		{"threshold text", "{name: a, metric: cpu.usage_percent, threshold: " + testToken + "}", "alerts.rules[1].threshold"},
+		{"threshold list", "{name: a, metric: cpu.usage_percent, threshold: [" + testToken + "]}", "line 4"},
+		{"no name", "{metric: cpu.usage_percent, threshold: 90}", "alerts.rules[1].name"},
+		{"same name", valid, "alerts.rules[1].name"},
+		{"metric", "{name: a, metric: " + testToken + ", threshold: 90}", "alerts.rules[1].metric"},
+		{"label", "{name: a, metric: cpu.usage_percent, label: " + testToken + ", threshold: 90}", "alerts.rules[1].label"},
+		{"when", "{name: a, metric: cpu.usage_percent, when: " + testToken + ", threshold: 90}", "alerts.rules[1].when"},
+		{"for", "{name: a, metric: cpu.usage_percent, for: " + testToken + ", threshold: 90}", "alerts.rules[1].for"},
+		{"for below interval", "{name: a, metric: cpu.usage_percent, for: 9s, threshold: 90}", "alerts.rules[1].for"},
+		{"cooldown", "{name: a, metric: cpu.usage_percent, cooldown: 1s, threshold: 90}", "alerts.rules[1].cooldown"},
+		{"unknown key", "{name: a, metric: cpu.usage_percent, limit: 1, threshold: 90}", `unknown key "limit"`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := Load(writeConfig(t, "alerts:\n  rules:\n    - "+valid+"\n    - "+tt.rule+"\n"), envFrom(nil))
+			if err == nil || !strings.Contains(err.Error(), tt.wantText) {
+				t.Errorf("error %v does not contain %q", err, tt.wantText)
+			}
+			if err != nil && strings.Contains(err.Error(), testToken) {
+				t.Errorf("error leaks a file value: %v", err)
+			}
+		})
+	}
+
+	many := "alerts:\n  rules:\n"
+	for i := range alert.MaxRules + 1 {
+		many += fmt.Sprintf("    - {name: r%d, metric: cpu.usage_percent, threshold: 90}\n", i)
+	}
+	if _, err := Load(writeConfig(t, many), envFrom(nil)); err == nil || !strings.Contains(err.Error(), "alerts.rules: ") {
+		t.Errorf("21 rules: %v", err)
+	}
+}
+
+func TestTelegramConfig(t *testing.T) {
+	for _, id := range []string{"1001", "-1001234567890", "@my_channel"} {
+		cfg, err := Load("", envFrom(map[string]string{envTelegramChatID: id, envTelegramAPIURL: "http://[::1]:18090"}))
+		if err != nil || cfg.Telegram.ChatID.Reveal() != id {
+			t.Errorf("chat id %s: %v", id, err)
+		}
+		if missing := cfg.Telegram.Missing(); !slices.Equal(missing, []string{envTelegramBotToken}) {
+			t.Errorf("missing = %q", missing)
+		}
+		if out, err := json.Marshal(cfg); err != nil || strings.Contains(string(out), id) {
+			t.Errorf("printed config shows the chat id: %s, %v", out, err)
+		}
 	}
 }
 

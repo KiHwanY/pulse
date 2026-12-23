@@ -379,6 +379,42 @@ func (b *Bolt) Stats(ctx context.Context) (Stats, error) {
 	}, nil
 }
 
+// PutAlertState는 Store를 구현한다.
+func (b *Bolt) PutAlertState(ctx context.Context, state []byte) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	err := b.db.Update(func(tx *bbolt.Tx) error {
+		bucket, err := tx.CreateBucketIfNotExists([]byte(bucketAlert))
+		if err != nil {
+			return fmt.Errorf("create bucket %s: %w", bucketAlert, err)
+		}
+		return bucket.Put([]byte(keyState), state)
+	})
+	if err != nil {
+		return fmt.Errorf("save alert state: %w", err)
+	}
+	return nil
+}
+
+// AlertState는 마지막으로 저장한 알림 상태를 읽는다. 없으면 nil이다.
+func (b *Bolt) AlertState(ctx context.Context) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	var state []byte
+	err := b.db.View(func(tx *bbolt.Tx) error {
+		if bucket := tx.Bucket([]byte(bucketAlert)); bucket != nil {
+			state = bytes.Clone(bucket.Get([]byte(keyState)))
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("read alert state: %w", err)
+	}
+	return state, nil
+}
+
 // Close는 진행 중인 트랜잭션이 끝나기를 기다린 뒤 파일을 닫는다.
 func (b *Bolt) Close() error {
 	if err := b.db.Close(); err != nil {

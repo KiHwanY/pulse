@@ -33,6 +33,21 @@ type fileConfig struct {
 		Path      *string `yaml:"path"`
 		Retention *string `yaml:"retention"`
 	} `yaml:"storage"`
+	Alerts struct {
+		Rules *[]fileRule `yaml:"rules"` // 비우면 nil, []면 빈 목록이다
+	} `yaml:"alerts"`
+}
+
+// fileRule은 알림 규칙 하나다. 형식 오류를 항목 이름과 함께 알려주려고 값을
+// 문자열로 받는다.
+type fileRule struct {
+	Name      string  `yaml:"name"`
+	Metric    string  `yaml:"metric"`
+	Label     string  `yaml:"label"`
+	When      *string `yaml:"when"`
+	Threshold string  `yaml:"threshold"`
+	For       *string `yaml:"for"`
+	Cooldown  *string `yaml:"cooldown"`
 }
 
 func readFile(path string) (fileConfig, error) {

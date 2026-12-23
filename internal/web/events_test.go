@@ -17,6 +17,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/KiHwanY/pulse/internal/alert"
 	"github.com/KiHwanY/pulse/internal/collector"
 	"github.com/KiHwanY/pulse/internal/storage"
 )
@@ -135,6 +136,9 @@ func TestEventsSendsChangesAndKeepsAlive(t *testing.T) {
 			"storage reason":    func(d *StatusData) { d.Storage.Reason = "disk_full" },
 			"collector down":    func(d *StatusData) { d.Collectors[0].State = storage.StateDown },
 			"collector reason":  func(d *StatusData) { d.Collectors[0].Reason = "stuck" },
+			"alert":             func(d *StatusData) { d.Alerts.Active = alertStatus().Active },
+			"rule has no value": func(d *StatusData) { d.Alerts.NoValue = []string{"a"} },
+			"delivery":          func(d *StatusData) { d.Alerts.Delivery.State = alert.DeliveryDown },
 			"collector removed": func(d *StatusData) { d.Collectors = d.Collectors[:len(d.Collectors)-1] },
 		}
 		for name, change := range changes {

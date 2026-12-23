@@ -1,6 +1,6 @@
 # Stage 3: 알림
 
-> 상태: **사용자 승인** (2026-12-23). 7장의 질문 4개는 모두 추천안대로 확정했다.
+> 상태: **구현 완료** (2026-12-23, [QA 보고서](../qa/stage-3-report.md)). 사용자 승인 2026-12-23. 7장의 질문 4개는 모두 추천안대로 확정했다.
 
 이 문서의 용량·시간 수치는 "측정"이라고 적지 않은 한 모두 **추정 또는 목표값**이다. 외부 사실은 2026-12-23에 확인했고 링크는 8장에 있다.
 
@@ -55,7 +55,7 @@ type Rule struct {
 	For, Cooldown time.Duration
 }
 
-func (r Rule) Validate(interval time.Duration) error // 값은 담지 않고 항목 이름만 담는다
+func (r Rule) Validate(interval time.Duration) []error // 값은 담지 않고 항목 이름만 담는다
 func DefaultRules() []Rule
 
 type Input struct {
@@ -71,6 +71,7 @@ type Sender interface {
 
 type SendError struct {
 	Reason     string        // 3.6의 값. 외부에서 온 문자열을 담지 않는다
+	Status     int           // HTTP 상태 코드. 응답을 받지 못했으면 0
 	RetryAfter time.Duration // 텔레그램이 정한 대기. 없으면 0
 }
 
@@ -82,14 +83,15 @@ type Options struct {
 	Input    func() Input
 	Read     func() (wall time.Time, mono time.Duration)
 	Sender   Sender             // nil이면 평가만 하고 보내지 않는다
+	Missing  []string           // Sender가 nil일 때 빠진 환경변수 이름
 	Saved    []byte             // 지난 실행의 상태. 없으면 nil
 	Save     func(state []byte) // 막히지 않아야 한다
 	Logger   *slog.Logger
 }
 
 func New(o Options) (*Manager, error)
-func (m *Manager) Run(ctx context.Context) error // 평가와 발송을 실행한다. 둘 다 끝난 뒤 반환
-func (m *Manager) Status() Status                // 복사본. 동시 호출 가능
+func (m *Manager) Run(ctx context.Context) // 평가와 발송을 실행한다. 둘 다 끝난 뒤 반환
+func (m *Manager) Status() Status          // 복사본. 동시 호출 가능
 
 type Status struct {
 	Active   []Alert  // 경고와 복구 확인 중. 시작 시각순
@@ -99,12 +101,11 @@ type Status struct {
 }
 
 type Alert struct {
-	Name, Metric, Label string
-	Value               float64
-	HasValue            bool // false면 마지막 평가에 값이 없었다
-	Condition           string // "90 % 이상" 또는 실패 원인
-	Since               time.Time
-	Recovering          bool
+	Name, Target  string // Target은 표시용 대상 이름
+	Metric, Label string // 현재 값은 화면이 같은 배치에서 찾는다
+	Condition     string // "90 % 이상" 또는 실패 원인
+	Since         time.Time
+	Recovering    bool
 }
 
 type DeliveryStatus struct {
@@ -192,7 +193,7 @@ alerts:
 - **오르내림(히스테리시스)**: 경고에 들어갈 때와 나올 때 모두 `for` 만큼 이어져야 한다. 값이 기준 근처에서 흔들리면 경고 전에는 경고가 되지 않고, 경고 뒤에는 복구되지 않는다. 대상 하나의 경고·복구 한 쌍은 `2 × for` 보다 자주 나올 수 없다. 별도의 복구 임계값은 두지 않는다. 대신 복구 알림이 `for` 만큼 늦으며, 본문에는 실제로 정상으로 돌아온 시각을 적는다. Prometheus의 `for`, `keep_firing_for` 와 같은 방식이다.
 - **값이 없는 것은 정상도 초과도 아니다.** 수집이 실패했다고 복구로 알리지 않고, 지난 값으로 다시 알리지도 않는다. 수집 실패는 3.4가 따로 알린다.
 - **시간**: 경과(`for`, 쿨다운, `3 × 주기`)는 모두 평가할 때 읽은 **단조 시계**로 잰다. 배치 시각은 새 배치인지 구별하는 데만 쓴다. 벽시계가 앞뒤로 뛰어도 경고가 앞당겨지거나 미뤄지지 않는다. 같은 배치 시각이 다시 오면 그 배치만 건너뛴다.
-- 1초 간격의 확인으로 생기는 오차 때문에 한 주기를 더 기다리지 않도록, `for` 와 쿨다운은 `주기 ÷ 2` 의 여유를 둔다(`probe.due` 와 같다).
+- 1초 간격의 확인으로 생기는 오차 때문에 한 주기를 더 기다리지 않도록, `for` 와 쿨다운은 `주기 ÷ 2` 의 여유를 둔다(`probe.due` 와 같다). 매초 확인하는 3.4의 실패 알림은 여유가 0.5초다.
 - 절전 중에는 단조 시계가 멈출 수 있어 깨어난 뒤 이어서 센다. 서버에서는 드문 일이라 받아들인다.
 - 전이는 시각과 관측을 인자로 받는 순수 함수로 만들어 표 전체를 테이블 테스트로 확인한다.
 
@@ -298,7 +299,7 @@ printf 'url = "https://api.telegram.org/bot%s/getUpdates"\n' "$PULSE_TELEGRAM_BO
 ```json
 {"version": 1,
  "active": [{"name": "디스크 사용률", "metric": "disk.used_percent", "label": "/",
-   "since": "2026-12-23T05:03:20Z", "last_notified": "2026-12-23T05:03:20Z"}],
+   "condition": "90 % 이상", "since": "2026-12-23T05:03:20Z", "last_notified": "2026-12-23T05:03:20Z"}],
  "outbox": [{"kind": "firing", "name": "...", "label": "/", "at": "...", "value": 92.3}]}
 ```
 
@@ -313,7 +314,7 @@ printf 'url = "https://api.telegram.org/bot%s/getUpdates"\n' "$PULSE_TELEGRAM_BO
 | 꺼진 동안 정상으로 돌아옴 | 켜진 뒤 `for` 동안 정상이면 [복구] |
 | 꺼진 동안 대상이 사라짐 | `max(for, 3 × 주기)` 뒤 [종료] |
 | 규칙의 기준만 바뀜 | 상태를 이어받고 새 기준으로 평가 |
-| 규칙이 없어지거나 지표가 바뀜 | 알림 없이 지운다. `info` 로그 |
+| 규칙이 없어지거나 지표가 바뀜 | 보내지 못한 것까지 알림 없이 지운다. `info` 로그 |
 | 텔레그램 설정 없이 경고가 됐다가 설정 후 재시작 | `last_notified` 가 비어 있으므로 [경고]를 보낸다 |
 | 저장 전에 강제 종료, 또는 저장 실패 중 재시작 | 마지막으로 저장된 상태로 돌아간다. 알림이 한 번 더 가거나 `for` 만큼 늦을 수 있다 |
 
@@ -372,8 +373,8 @@ printf 'url = "https://api.telegram.org/bot%s/getUpdates"\n' "$PULSE_TELEGRAM_BO
 
 ```text
 경고 2건: 디스크 사용률 /data 외 1건 · 마지막 수집 14:08:20 KST (2초 전)
-경고   디스크 사용률 /data · 92.3 % (기준 90 % 이상) · 14:03:20 KST부터
-       수집 실패 디스크 /backup · 응답 없음 · 14:01:10 KST부터
+경고: 디스크 사용률 /data  92.3 % (기준 90 % 이상) · 14:03:20 KST부터
+경고: 수집 실패 디스크 /backup  응답 없음 · 14:04:10 KST부터
 ...
 디스크     /data    92.3 %  =========-   ...   경고
 ...
@@ -388,12 +389,12 @@ printf 'url = "https://api.telegram.org/bot%s/getUpdates"\n' "$PULSE_TELEGRAM_BO
 | 상황 | 표시 |
 | --- | --- |
 | 복구 확인 중 | `경고(복구 확인 중)` |
-| 경고인데 현재 값이 없음 | `경고 · 현재 값 없음` |
+| 경고인데 현재 값이 없음 | 목록에 `현재 값 없음 (기준 90 % 이상)`. 지표 칸은 수집 실패 이유를 그대로 표시 |
 | 텔레그램 설정 없음 | `꺼짐: PULSE_TELEGRAM_CHAT_ID가 없습니다` (빠진 이름) |
 | 아직 보낸 적 없음 | `발송 대기: 아직 보낸 알림이 없습니다` |
 | 발송 실패 | `발송 실패: 토큰을 확인하세요 · 대기 2건 · 버림 0건` |
 
-- **발송 실패는 텔레그램으로 알릴 수 없으므로** 화면과 로그가 유일한 통로다. 로그는 상태가 바뀔 때만 남긴다(실패 `warn`, 복구 `info`).
+- **발송 실패는 텔레그램으로 알릴 수 없으므로** 화면과 로그가 유일한 통로다. 로그는 상태가 바뀔 때만 남긴다(실패 `warn`, 복구 `info`). 실패 중에 토큰·대화 ID처럼 사람이 고쳐야 하는 원인으로 바뀌면 한 번 더 남긴다.
 - 모든 상태를 글자로 적고, 테두리 색은 보조로만 쓴다. CSP는 그대로이고 `style=` 을 쓰지 않는다. `app.js` 는 바꾸지 않는다.
 - SSE는 경고 목록과 발송 상태가 바뀔 때도 보낸다(`statusChanged` 에 조건 추가).
 

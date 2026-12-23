@@ -89,6 +89,13 @@ templ choiceField(label, name string, choices []choice) {
 templ statusSection(s statusView) {
 	<div data-now={ s.Now } data-saved={ s.Saved } data-clock={ s.Clock } data-summary={ s.Summary }>
 		<p class="summary"><strong>{ s.Summary }</strong> <span>{ s.Age }</span></p>
+		if len(s.Alerts) > 0 {
+			<ul class="alerts" aria-label="진행 중인 경고">
+				for _, a := range s.Alerts {
+					<li><strong>{ a.Name }</strong> <span>{ a.State }</span></li>
+				}
+			</ul>
+		}
 		<ul class="metrics">
 			for _, m := range s.Metrics {
 				<li>
@@ -148,6 +155,10 @@ templ statusSection(s statusView) {
 			}
 			<dt>저장</dt>
 			<dd>{ s.Storage }</dd>
+			<dt>알림 규칙</dt>
+			<dd>{ s.Rules }</dd>
+			<dt>텔레그램</dt>
+			<dd>{ s.Delivery }</dd>
 			<dt>가동 시간</dt>
 			<dd>{ s.Uptime }</dd>
 		</dl>

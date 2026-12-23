@@ -14,6 +14,7 @@ import (
 //	series  시계열 ID                    → JSON seriesRecord
 //	recent  시각 8B + 호스트 ID 4B       → (시계열 ID 4B + float64 8B) × N
 //	chunk   블록 시작 8B + 시계열 ID 4B  → (블록 안의 초 2B + float64 8B) × N
+//	alert   state                        → JSON. 처음 쓸 때 만들며 없어도 된다
 const (
 	formatVersion = 1
 	blockSeconds  = 3600
@@ -23,7 +24,9 @@ const (
 	bucketSeries = "series"
 	bucketRecent = "recent"
 	bucketChunk  = "chunk"
+	bucketAlert  = "alert"
 	keyVersion   = "format_version"
+	keyState     = "state"
 
 	recentEntrySize = 12
 	chunkEntrySize  = 10

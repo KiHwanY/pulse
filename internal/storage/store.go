@@ -82,6 +82,8 @@ type Store interface {
 	// 반환한다.
 	Maintain(ctx context.Context, r MaintainRequest) (more bool, err error)
 	Stats(ctx context.Context) (Stats, error)
+	// PutAlertState는 알림 상태를 통째로 바꾼다. 내용은 해석하지 않는다.
+	PutAlertState(ctx context.Context, state []byte) error
 	Close() error
 }
 

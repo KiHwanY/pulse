@@ -23,6 +23,8 @@ type fakeStore struct {
 	saved      []Batch
 	attempts   []time.Time
 	retentions []time.Duration
+	alerts     []string
+	alertFail  error
 }
 
 func (f *fakeStore) Append(_ context.Context, batches []Batch) (AppendResult, error) {
@@ -218,6 +220,63 @@ func TestWriterFlushesOnShutdown(t *testing.T) {
 				t.Errorf("stillFailing=%v: saved %d", stillFailing, saved)
 			}
 		})
+	}
+}
+
+func (f *fakeStore) PutAlertState(_ context.Context, state []byte) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.alertFail != nil {
+		return f.alertFail
+	}
+	f.alerts = append(f.alerts, string(state))
+	return nil
+}
+
+func TestWriterSavesAlertsWithoutAffectingMetrics(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		store := &fakeStore{alertFail: errors.New("boom")}
+		w, stop := startWriter(t, store)
+		w.Enqueue(cpuBatch(at(0, 0, 1), 1))
+		w.SaveAlerts([]byte("old"))
+		synctest.Wait()
+		if s := w.Status(); s.State != StateUp || !slices.Equal(store.savedValues(), numbered(1, 1)) {
+			t.Errorf("status = %+v, saved %v", s, store.savedValues())
+		}
+
+		store.mu.Lock()
+		store.alertFail = nil
+		store.mu.Unlock()
+		w.Enqueue(cpuBatch(at(0, 0, 2), 2)) // 다음 저장 때 다시 시도한다
+		synctest.Wait()
+
+		store.set(errors.New("boom"), nil)
+		w.Enqueue(cpuBatch(at(0, 0, 3), 3))
+		synctest.Wait()
+		w.SaveAlerts([]byte("skipped"))
+		w.SaveAlerts([]byte("last"))
+		if err := stop(); err == nil { // 지표를 저장하지 못해도 상태는 저장한다
+			t.Error("Run succeeded although metrics were not saved")
+		}
+		if !slices.Equal(store.alerts, []string{"old", "last"}) {
+			t.Errorf("alert states = %q", store.alerts)
+		}
+	})
+}
+
+func TestWriterStatusDelayed(t *testing.T) {
+	for _, tt := range []struct {
+		s    WriterStatus
+		want bool
+	}{
+		{WriterStatus{State: StateUp, Queued: 3}, false},
+		{WriterStatus{State: StateUp, Queued: 4}, true},
+		{WriterStatus{State: StateUnknown, Queued: 4}, true},
+		{WriterStatus{State: StateDown, Queued: 60}, false},
+	} {
+		if got := tt.s.Delayed(); got != tt.want {
+			t.Errorf("%+v: %v", tt.s, got)
+		}
 	}
 }
 

@@ -12,6 +12,7 @@ import (
 
 const (
 	queueCapacity  = 60
+	maxQueued      = 3 // 이보다 많이 밀리면 저장이 늦은 것이다
 	minRetryDelay  = time.Second
 	maxRetryDelay  = time.Minute
 	finalFlushTime = 5 * time.Second
@@ -50,6 +51,10 @@ type WriterStatus struct {
 	Stats               Stats
 }
 
+// Delayed는 저장이 실패를 알리지 않고 멈췄는지 알려준다. 디스크가 응답하지
+// 않으면 저장 호출이 돌아오지 않아 상태가 up으로 남는다.
+func (s WriterStatus) Delayed() bool { return s.State != StateDown && s.Queued > maxQueued }
+
 // Writer는 배치를 대기열에 받아 고루틴 하나에서 저장한다. 저장이 느리거나
 // 실패해도 수집은 막히지 않는다.
 type Writer struct {
@@ -59,11 +64,14 @@ type Writer struct {
 	clock  clockCheck
 	warned bool // 시계열 상한 경고를 이미 남겼는지
 
+	alertsFailed bool // 알림 상태 저장이 실패하고 있다
+
 	mu       sync.Mutex
 	queue    []Batch
 	inflight int // queue 앞쪽에서 지금 저장 중인 배치 수
 	evicted  int // 저장 중에 밀려난 배치 수. 저장이 실패하면 버린 것이 된다
 	latest   Batch
+	alerts   []byte // 아직 저장하지 못한 알림 상태
 	status   WriterStatus
 }
 
@@ -104,10 +112,23 @@ func (w *Writer) Enqueue(b Batch) {
 	if firstDrop {
 		w.opts.Logger.Warn("write queue is full, dropping oldest batches", slog.Int("capacity", queueCapacity))
 	}
+	w.signal()
+}
+
+func (w *Writer) signal() {
 	select {
 	case w.wake <- struct{}{}:
 	default:
 	}
+}
+
+// SaveAlerts는 저장할 알림 상태를 맡기고 바로 돌아온다. 아직 저장하지 않은
+// 이전 상태는 버린다.
+func (w *Writer) SaveAlerts(state []byte) {
+	w.mu.Lock()
+	w.alerts = state
+	w.mu.Unlock()
+	w.signal()
 }
 
 // Latest는 마지막으로 받아들인 배치를 반환한다. 저장이 실패해도 갱신된다.
@@ -163,6 +184,7 @@ func (w *Writer) Run(ctx context.Context) error {
 			continue
 		}
 		delay = 0
+		w.flushAlerts(ctx)
 		w.maintain(ctx)
 		w.refreshStats(ctx)
 	}
@@ -171,10 +193,36 @@ func (w *Writer) Run(ctx context.Context) error {
 func (w *Writer) finalFlush(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), finalFlushTime)
 	defer cancel()
-	if err := w.flush(ctx); err != nil {
+	err := w.flush(ctx)
+	w.flushAlerts(ctx)
+	if err != nil {
 		return fmt.Errorf("save remaining batches: %w", err)
 	}
 	return nil
+}
+
+// flushAlerts는 맡아 둔 알림 상태를 저장한다. 실패하면 다음 저장 때 다시
+// 시도하고, 지표의 저장 상태에는 영향을 주지 않는다.
+func (w *Writer) flushAlerts(ctx context.Context) {
+	w.mu.Lock()
+	state := w.alerts
+	w.alerts = nil
+	w.mu.Unlock()
+	if state == nil {
+		return
+	}
+	err := w.store.PutAlertState(ctx, state)
+	if err != nil {
+		w.mu.Lock()
+		if w.alerts == nil {
+			w.alerts = state
+		}
+		w.mu.Unlock()
+		if !w.alertsFailed && ctx.Err() == nil {
+			w.opts.Logger.Warn("save alert state failed", slog.Any("error", err))
+		}
+	}
+	w.alertsFailed = err != nil
 }
 
 // flush는 대기열에 있는 배치를 트랜잭션 하나로 저장한다. 실패하면 배치는

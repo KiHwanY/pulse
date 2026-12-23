@@ -13,6 +13,7 @@ import (
 
 	"github.com/a-h/templ"
 
+	"github.com/KiHwanY/pulse/internal/alert"
 	"github.com/KiHwanY/pulse/internal/collector"
 	"github.com/KiHwanY/pulse/internal/storage"
 )
@@ -28,6 +29,7 @@ type StatusData struct {
 	Collectors []collector.ProbeStatus
 	Storage    storage.WriterStatus
 	Latest     storage.Batch // 마지막으로 수집한 값. 없으면 At이 zero
+	Alerts     alert.Status
 }
 
 // Deps는 핸들러가 쓰는 의존성이다. 모든 항목이 필수다.

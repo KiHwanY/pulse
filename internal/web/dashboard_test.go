@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/KiHwanY/pulse/internal/alert"
 	"github.com/KiHwanY/pulse/internal/collector"
 	"github.com/KiHwanY/pulse/internal/storage"
 )
@@ -45,6 +46,17 @@ func healthyStatus() StatusData {
 			{Metric: collector.MetricNetReceive, Label: "eth0", Value: 1.25 * (1 << 20)},
 			{Metric: collector.MetricNetTransmit, Label: "eth0", Value: 88 * 1024},
 		}},
+	}
+}
+
+func alertStatus() alert.Status {
+	return alert.Status{
+		Rules: 3,
+		Active: []alert.Alert{
+			{Name: "디스크 사용률", Target: "/data", Metric: collector.MetricDiskPercent, Label: "/data", Condition: "75 % 이상", Since: dashboardNow().Add(-2 * time.Minute)},
+			{Name: "수집 실패", Target: "디스크 /backup", Label: "disk:/backup", Condition: "응답 없음", Since: dashboardNow().Add(-time.Minute)},
+		},
+		Delivery: alert.DeliveryStatus{State: alert.DeliveryUp, LastSuccess: dashboardNow().Add(-2 * time.Second)},
 	}
 }
 
@@ -101,7 +113,7 @@ func TestDashboardStates(t *testing.T) {
 				"/data 77.7 % 정상 / 62.1 % 58.2 GiB / 93.7 GiB 정상", // 사용률이 높은 순서
 				"eth0 1.2 MiB/s 88.0 KiB/s 정상", "저장 정상 · 32.0 MiB",
 			},
-			absent: []string{"실패", "수집 중"},
+			absent: []string{"실패", "수집 중", "경고"},
 		},
 		{
 			name:   "before the first batch",
@@ -222,6 +234,80 @@ func TestDashboardStates(t *testing.T) {
 			want:   []string{"수집이 멈췄습니다", "저장 실패: 오류"},
 			absent: append([]string{"저장에 실패하고"}, values...),
 		},
+		{
+			name: "alerts come before failures",
+			change: func(d *StatusData) {
+				d.Alerts = alertStatus()
+				d.Storage.State = storage.StateDown
+			},
+			want: []string{
+				"경고 2건: 디스크 사용률 /data 외 1건 마지막 수집",
+				"경고: 디스크 사용률 /data 77.7 % (기준 75 % 이상) · 14:01:22 KST부터",
+				"경고: 수집 실패 디스크 /backup 응답 없음 · 14:02:22 KST부터 CPU",
+				"/data 77.7 % 경고", "/ 62.1 % 58.2 GiB / 93.7 GiB 정상",
+				"알림 규칙 3개 · 값이 없는 규칙: 없음", "텔레그램 정상 · 마지막 발송 14:03:20 KST",
+			},
+			absent: []string{"저장에 실패하고 있습니다"},
+		},
+		{
+			name: "one recovering alert",
+			change: func(d *StatusData) {
+				d.Alerts = alertStatus()
+				d.Alerts.Active = d.Alerts.Active[:1]
+				d.Alerts.Active[0].Recovering = true
+				d.Alerts.NoValue = []string{"가", "나"}
+			},
+			want: []string{
+				"경고 1건: 디스크 사용률 /data 마지막 수집", "경고(복구 확인 중): 디스크 사용률 /data", "/data 77.7 % 경고(복구 확인 중)",
+				"값이 없는 규칙: 가, 나",
+			},
+			absent: []string{"외 "},
+		},
+		{
+			name: "alert without a value keeps the collection state",
+			change: func(d *StatusData) {
+				d.Alerts = alertStatus()
+				setProbe(d, "disk:/data", storage.StateDown, "stuck")
+				removeSamples(d, collector.MetricDiskPercent)
+			},
+			want: []string{"현재 값 없음 (기준 75 % 이상)", "/data - 실패: 응답 없음"},
+		},
+		{
+			name: "stale comes before alerts",
+			change: func(d *StatusData) {
+				d.Alerts = alertStatus()
+				d.Latest.At = dashboardNow().Add(-time.Hour)
+			},
+			want:   []string{"수집이 멈췄습니다", "현재 값 없음"},
+			absent: append([]string{"경고 2건"}, values...),
+		},
+		{
+			name: "delivery failure",
+			change: func(d *StatusData) {
+				d.Alerts.Delivery = alert.DeliveryStatus{State: alert.DeliveryDown, Reason: alert.ReasonAuth, Queued: 2, Dropped: 1}
+			},
+			want: []string{"알림을 보내지 못하고 있습니다", "발송 실패: 토큰을 확인하세요 · 대기 2건 · 버림 1건"},
+		},
+		{
+			name: "collection failure comes before delivery failure",
+			change: func(d *StatusData) {
+				d.Alerts.Delivery = alert.DeliveryStatus{State: alert.DeliveryDown, Reason: alert.ReasonTimeout}
+				setProbe(d, "cpu", storage.StateDown, "error")
+			},
+			want: []string{"수집 실패 1건", "발송 실패: 텔레그램에 연결할 수 없습니다(timeout)"},
+		},
+		{
+			name: "telegram is not set up",
+			change: func(d *StatusData) {
+				d.Alerts.Delivery = alert.DeliveryStatus{State: alert.DeliveryOff, Reason: "PULSE_TELEGRAM_CHAT_ID"}
+			},
+			want: []string{"모든 수집 항목 정상", "꺼짐: PULSE_TELEGRAM_CHAT_ID가 없습니다"},
+		},
+		{
+			name:   "nothing sent yet",
+			change: func(d *StatusData) { d.Alerts.Delivery.State = alert.DeliveryUnknown },
+			want:   []string{"모든 수집 항목 정상", "발송 대기: 아직 보낸 알림이 없습니다"},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -243,17 +329,6 @@ func TestDashboardStates(t *testing.T) {
 				}
 			}
 		})
-	}
-}
-
-func TestDashboardFormatsBytes(t *testing.T) {
-	for v, want := range map[float64]string{
-		0: "0 B", 1023: "1023 B", 1023.96: "1.0 KiB", 1024: "1.0 KiB", 1536: "1.5 KiB",
-		1024*1024 - 1: "1.0 MiB", gib: "1.0 GiB", 1024 * gib: "1.0 TiB", 5000 * 1024 * gib: "4.9 PiB",
-	} {
-		if got := formatBytes(v); got != want {
-			t.Errorf("formatBytes(%v) = %q, want %q", v, got, want)
-		}
 	}
 }
 

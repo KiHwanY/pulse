@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/KiHwanY/pulse/internal/alert"
 	"github.com/KiHwanY/pulse/internal/collector"
 	"github.com/KiHwanY/pulse/internal/storage"
 )
@@ -20,9 +21,6 @@ import (
 const (
 	noValue    = "-"
 	diskPrefix = "disk:"
-
-	// 배치가 이보다 많이 밀려 있으면 저장이 실패하지 않았어도 늦은 것이다.
-	maxQueued = 3
 )
 
 // metricView는 지표 하나의 표시 내용이다. 모든 상태는 State에 글자로 적는다.
@@ -39,12 +37,15 @@ type statusView struct {
 	Now, Saved string // Unix 초. app.js가 차트를 다시 읽을 때를 정한다
 	Clock      string // 이 화면을 만든 시각
 	Summary    string
-	Age        string // 마지막 수집 시각과 경과
+	Age        string       // 마지막 수집 시각과 경과
+	Alerts     []metricView // Name과 State만 쓴다
 	Metrics    []metricView
 	Disks      []metricView
 	Networks   []metricView // Value는 수신, Detail은 송신
 	Probes     []metricView // Name과 State만 쓴다
 	Storage    string
+	Rules      string // 알림 규칙
+	Delivery   string // 텔레그램 발송
 	Uptime     string
 }
 
@@ -100,13 +101,25 @@ func buildStatusView(data StatusData, now, startedAt time.Time, loc *time.Locati
 	}
 	v.Disks = b.diskViews()
 	v.Networks = b.networkViews()
-	v.Probes = []metricView{
+	v.Probes = []metricView{ // 경고로 바꾸기 전의 수집 상태다
 		{Name: "CPU", State: v.Metrics[0].State},
 		{Name: "메모리", State: v.Metrics[1].State},
 		{Name: "스왑", State: v.Metrics[2].State},
 		{Name: "네트워크", State: b.stateText("network", b.hasNetworkValue())},
 		{Name: "디스크 목록", State: b.stateText("disk", true)},
 	}
+	for i, group := range []string{"cpu.", "mem.", "swap."} {
+		b.markAlert(&v.Metrics[i], group, "")
+	}
+	for i := range v.Disks {
+		b.markAlert(&v.Disks[i], "disk.", v.Disks[i].Name)
+	}
+	for i := range v.Networks {
+		b.markAlert(&v.Networks[i], "net.", v.Networks[i].Name)
+	}
+	v.Alerts = b.alertViews()
+	v.Rules = b.rulesText()
+	v.Delivery = b.deliveryText()
 	v.Storage = b.storageText()
 	v.Summary = b.summary()
 	return v
@@ -164,7 +177,7 @@ func (b *statusBuilder) percentView(name, probe, metric, label string) metricVie
 	_, has := b.values[[2]string{metric, label}]
 	v := metricView{Name: name, Value: noValue, State: b.stateText(probe, has)}
 	if percent, ok := b.current(probe, metric, label); ok {
-		v.Value = formatPercent(percent)
+		v.Value = collector.FormatPercent(percent)
 		v.Percent = strconv.FormatFloat(min(max(percent, 0), 100), 'f', 1, 64)
 	}
 	return v
@@ -176,7 +189,7 @@ func (b *statusBuilder) usage(probe, used, total, label string) string {
 	if !ok1 || !ok2 {
 		return ""
 	}
-	return formatBytes(u) + " / " + formatBytes(t)
+	return collector.FormatBytes(u) + " / " + collector.FormatBytes(t)
 }
 
 func (b *statusBuilder) memoryView() metricView {
@@ -224,25 +237,105 @@ func (b *statusBuilder) networkViews() []metricView {
 		}
 		v := metricView{Name: s.Label, Value: noValue, Detail: noValue, State: b.stateText("network", true)}
 		if rx, ok := b.current("network", collector.MetricNetReceive, s.Label); ok {
-			v.Value = formatBytes(rx) + "/s"
+			v.Value = collector.FormatBytes(rx) + "/s"
 		}
 		if tx, ok := b.current("network", collector.MetricNetTransmit, s.Label); ok {
-			v.Detail = formatBytes(tx) + "/s"
+			v.Detail = collector.FormatBytes(tx) + "/s"
 		}
 		views = append(views, v)
 	}
 	return views
 }
 
-// storageDelayed는 저장이 실패를 알리지 않고 멈췄는지 알려준다. 디스크가
-// 응답하지 않으면 저장 호출이 돌아오지 않아 상태가 up으로 남는다.
-func (b *statusBuilder) storageDelayed() bool {
-	return b.data.Storage.State != storage.StateDown && b.data.Storage.Queued > maxQueued
+// markAlert는 값이 정상으로 수집되는 칸에 경고를 표시한다. 수집이 실패한 칸은
+// 그 이유를 그대로 둔다.
+func (b *statusBuilder) markAlert(v *metricView, metricPrefix, label string) {
+	for _, a := range b.data.Alerts.Active {
+		if !strings.HasPrefix(a.Metric, metricPrefix) || a.Label != label {
+			continue
+		}
+		switch {
+		case v.State == "정상" && a.Recovering:
+			v.State = "경고(복구 확인 중)"
+		case v.State == "정상", v.State == "경고(복구 확인 중)" && !a.Recovering:
+			v.State = "경고"
+		}
+	}
+}
+
+func alertName(a alert.Alert) string {
+	if a.Target == "" {
+		return a.Name
+	}
+	return a.Name + " " + a.Target
+}
+
+// alertViews는 진행 중인 경고다. 값은 화면의 다른 곳과 같은 배치에서 읽는다.
+func (b *statusBuilder) alertViews() []metricView {
+	views := make([]metricView, 0, len(b.data.Alerts.Active))
+	for _, a := range b.data.Alerts.Active {
+		parts := []string{a.Condition}
+		if a.Metric != "" {
+			current := "현재 값 없음"
+			if value, ok := b.values[[2]string{a.Metric, a.Label}]; ok && !b.stale {
+				current = collector.FormatValue(a.Metric, value)
+			}
+			parts[0] = current + " (기준 " + a.Condition + ")"
+		}
+		parts = append(parts, b.clock(a.Since)+"부터")
+		title := "경고: "
+		if a.Recovering {
+			title = "경고(복구 확인 중): "
+		}
+		views = append(views, metricView{Name: title + alertName(a), State: strings.Join(parts, " · ")})
+	}
+	return views
+}
+
+func (b *statusBuilder) rulesText() string {
+	names := "없음"
+	if len(b.data.Alerts.NoValue) > 0 {
+		names = strings.Join(b.data.Alerts.NoValue, ", ")
+	}
+	return fmt.Sprintf("%d개 · 값이 없는 규칙: %s", b.data.Alerts.Rules, names)
+}
+
+func (b *statusBuilder) deliveryText() string {
+	d := b.data.Alerts.Delivery
+	switch d.State {
+	case alert.DeliveryUp:
+		return "정상 · 마지막 발송 " + b.clock(d.LastSuccess)
+	case alert.DeliveryDown:
+		return fmt.Sprintf("발송 실패: %s · 대기 %d건 · 버림 %d건", deliveryReason(d.Reason), d.Queued, d.Dropped)
+	case alert.DeliveryUnknown:
+		return "발송 대기: 아직 보낸 알림이 없습니다"
+	default:
+		return "꺼짐: " + d.Reason + "가 없습니다"
+	}
+}
+
+func deliveryReason(reason string) string {
+	switch reason {
+	case alert.ReasonAuth:
+		return "토큰을 확인하세요"
+	case alert.ReasonChat:
+		return "대화 ID와 봇의 권한을 확인하세요"
+	case alert.ReasonChatMoved:
+		return "그룹의 ID가 바뀌었습니다. 다시 확인해 설정하세요"
+	case alert.ReasonRateLimited:
+		return "전송 제한. 잠시 뒤 다시 보냅니다"
+	case alert.ReasonServer:
+		return "텔레그램 서버 오류"
+	case alert.ReasonBadResponse:
+		return "예상하지 못한 응답"
+	default:
+		return "텔레그램에 연결할 수 없습니다(" + reason + ")"
+	}
 }
 
 func (b *statusBuilder) storageText() string {
 	s := b.data.Storage
-	if b.storageDelayed() {
+	if b.data.Storage.Delayed() {
 		return fmt.Sprintf("저장 지연: 대기 %d건. 차트에는 저장된 값만 나옵니다", s.Queued)
 	}
 	switch s.State {
@@ -253,7 +346,7 @@ func (b *statusBuilder) storageText() string {
 		}
 		return fmt.Sprintf("저장 실패: %s · 대기 %d건 · 버림 %d건. 차트에는 저장된 값만 나옵니다", reason, s.Queued, s.Dropped)
 	case storage.StateUp:
-		return "정상 · " + formatBytes(float64(s.Stats.FileBytes))
+		return "정상 · " + collector.FormatBytes(float64(s.Stats.FileBytes))
 	default:
 		return "첫 저장 대기 중"
 	}
@@ -276,33 +369,26 @@ func (b *statusBuilder) summary() string {
 	switch {
 	case b.stale:
 		return "수집이 멈췄습니다. 마지막 수집 " + b.clock(b.data.Latest.At)
+	case len(b.data.Alerts.Active) > 0:
+		first := b.data.Alerts.Active[0]
+		text := fmt.Sprintf("경고 %d건: %s", len(b.data.Alerts.Active), alertName(first))
+		if more := len(b.data.Alerts.Active) - 1; more > 0 {
+			text += fmt.Sprintf(" 외 %d건", more)
+		}
+		return text
 	case b.data.Storage.State == storage.StateDown:
 		return "저장에 실패하고 있습니다"
-	case b.storageDelayed():
+	case b.data.Storage.Delayed():
 		return "저장이 늦어지고 있습니다"
 	case failed > 0:
 		return fmt.Sprintf("수집 실패 %d건", failed)
+	case b.data.Alerts.Delivery.State == alert.DeliveryDown:
+		return "알림을 보내지 못하고 있습니다"
 	case collecting || !hasCPU || !b.hasNetworkValue():
 		return "수집 중"
 	default:
 		return "모든 수집 항목 정상"
 	}
-}
-
-func formatPercent(v float64) string { return strconv.FormatFloat(v, 'f', 1, 64) + " %" }
-
-// formatBytes는 1,024 단위로 표시한다.
-func formatBytes(v float64) string {
-	units := []string{"B", "KiB", "MiB", "GiB", "TiB", "PiB"}
-	i := 0
-	for v >= 1023.95 && i < len(units)-1 { // 반올림해서 1024.0이 되지 않게 한다
-		v /= 1024
-		i++
-	}
-	if i == 0 {
-		return strconv.FormatFloat(v, 'f', 0, 64) + " B"
-	}
-	return strconv.FormatFloat(v, 'f', 1, 64) + " " + units[i]
 }
 
 // pageView는 화면 전체의 내용이다.

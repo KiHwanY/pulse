@@ -1,2 +1,2 @@
-// Package alert는 알림 규칙을 평가하고 상태 변화를 관리한다. 3단계에서 구현한다.
+// Package alert는 알림 규칙을 평가하고, 상태가 바뀔 때만 알림을 보낸다.
 package alert
