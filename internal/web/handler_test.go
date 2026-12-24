@@ -28,8 +28,12 @@ func testDeps(t *testing.T) Deps {
 		RollupRetention: 90 * 24 * time.Hour,
 		Status:          emptyStatus,
 		Done:            t.Context().Done(),
+		Read:            testRead,
 	}
 }
+
+// testRead는 움직이지 않는 시계다.
+func testRead() (time.Time, time.Duration) { return time.Time{}, 0 }
 
 func serveRequest(t *testing.T, h http.Handler, method, path string) (*httptest.ResponseRecorder, string) {
 	t.Helper()
@@ -143,6 +147,7 @@ func TestNewHandlerRequiresAllDependencies(t *testing.T) {
 		"store":    func(d *Deps) { d.Store = nil },
 		"status":   func(d *Deps) { d.Status = nil },
 		"done":     func(d *Deps) { d.Done = nil },
+		"read":     func(d *Deps) { d.Read = nil },
 	}
 	for name, remove := range tests {
 		t.Run(name, func(t *testing.T) {

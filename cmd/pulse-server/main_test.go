@@ -3,6 +3,9 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -23,12 +26,14 @@ import (
 	"github.com/KiHwanY/pulse/internal/agent"
 	"github.com/KiHwanY/pulse/internal/metric"
 	"github.com/KiHwanY/pulse/internal/report"
+	"github.com/KiHwanY/pulse/internal/serve/servetest"
 	"github.com/KiHwanY/pulse/internal/setting"
 )
 
 const (
 	testToken  = "test-secret-123"
 	agentToken = "test-secret-agent-token-0123456789ab"
+	webSecret  = "test-secret-web-0123456789"
 )
 
 func envFrom(values map[string]string) setting.LookupEnv {
@@ -92,6 +97,10 @@ func TestRunExitCodes(t *testing.T) {
 			"ingest port in use", []string{"-config", "ok.yaml"},
 			withIngest(map[string]string{"PULSE_INGEST_LISTEN": busy.Addr().String(), "PULSE_LISTEN": "127.0.0.1:0", "PULSE_STORAGE_PATH": "data/pulse.db"}), exitError, "ingest.listen: listen on",
 		},
+		{
+			"dashboard certificate is missing", nil,
+			withIngest(map[string]string{"PULSE_LISTEN": "127.0.0.1:0", "PULSE_TLS_CERT": "no-such-file", "PULSE_TLS_KEY": "no-such-file"}), exitConfig, "server.tls_cert",
+		},
 	}...)
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -135,7 +144,7 @@ func TestSecretsNeverAppearInOutput(t *testing.T) {
 	t.Chdir(t.TempDir())
 	for _, format := range []string{"text", "json"} {
 		env := envFrom(map[string]string{
-			"PULSE_TELEGRAM_BOT_TOKEN": testToken, "PULSE_AGENT_TOKEN": testToken,
+			"PULSE_TELEGRAM_BOT_TOKEN": testToken, "PULSE_AGENT_TOKEN": testToken, "PULSE_WEB_PASSWORD": webSecret,
 			"PULSE_LOG_LEVEL": "debug", "PULSE_LOG_FORMAT": format, "PULSE_LISTEN": "127.0.0.1:0",
 		})
 		ctx, cancel := context.WithCancel(t.Context())
@@ -154,7 +163,7 @@ func TestSecretsNeverAppearInOutput(t *testing.T) {
 		}
 
 		output := stdout.String() + stderr.String()
-		if strings.Contains(output, testToken) {
+		if strings.Contains(output, testToken) || strings.Contains(output, webSecret) {
 			t.Errorf("format %s: output leaks the token: %s", format, output)
 		}
 		if !strings.Contains(stdout.String(), "[REDACTED]") || !strings.Contains(stderr.String(), "[REDACTED]") {
@@ -291,6 +300,70 @@ func TestCollectsStoresAndServes(t *testing.T) {
 	}
 	if logs := stop(); !strings.Contains(logs, "accessible to other users") {
 		t.Errorf("no warning about database permissions in %s", logs)
+	}
+}
+
+// TestDashboardOverTLS는 비밀번호, 허용한 이름, 인증서를 모두 켠 서버를 실행한다.
+func TestDashboardOverTLS(t *testing.T) {
+	t.Chdir(t.TempDir())
+	roots := x509.NewCertPool()
+	roots.AddCert(servetest.WriteCertificate(t, "cert", "key", 1, "pulse.test"))
+	if err := os.WriteFile("pulse.yaml", []byte("server: {allowed_hosts: [pulse.test]}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	addr, stop := startServer(t, map[string]string{
+		"PULSE_HOST_NAME": "test-host", "PULSE_LOG_LEVEL": "debug", "PULSE_WEB_PASSWORD": webSecret,
+		"PULSE_TLS_CERT": "cert", "PULSE_TLS_KEY": "key",
+	})
+	client := &http.Client{Transport: &http.Transport{
+		TLSClientConfig: &tls.Config{RootCAs: roots, ServerName: "pulse.test", MinVersion: tls.VersionTLS12}, ForceAttemptHTTP2: true,
+	}}
+	defer client.CloseIdleConnections()
+	get := func(scheme, host, path, password string) (status, major int) {
+		t.Helper()
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, scheme+"://"+addr+path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Host = host
+		if password != "" {
+			req.SetBasicAuth("pulse", password)
+		}
+		res, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = res.Body.Close() }) // 실시간 연결은 서버가 먼저 닫는다
+		return res.StatusCode, res.ProtoMajor
+	}
+	for _, tt := range []struct {
+		scheme, host, path, password string
+		want                         int
+	}{
+		{"https", "pulse.test", "/", webSecret, 200},
+		{"https", "pulse.test", "/", "", 401},
+		{"https", "pulse.test", "/", "wrong", 401},
+		{"https", "pulse.test", "/healthz", "", 200},
+		{"https", "evil.test", "/", webSecret, 421},
+		{"http", "pulse.test", "/", webSecret, 400},
+	} {
+		if status, major := get(tt.scheme, tt.host, tt.path, tt.password); status != tt.want || major != 1 {
+			t.Errorf("%+v = %d, HTTP/%d", tt, status, major)
+		}
+	}
+	for range 4 {
+		if status, _ := get("https", "pulse.test", "/events", webSecret); status != http.StatusOK {
+			t.Errorf("live connection = %d", status)
+		}
+	}
+	began := time.Now()
+	logs := stop()
+	if took := time.Since(began); took > 2*time.Second || !strings.Contains(logs, "shutdown complete") {
+		t.Errorf("shutdown took %s: %s", took, logs)
+	}
+	if !strings.Contains(logs, `"password":true,"tls":true`) || strings.Contains(logs, webSecret) ||
+		strings.Contains(logs, base64.StdEncoding.EncodeToString([]byte("pulse:"+webSecret))) {
+		t.Errorf("logs = %s", logs)
 	}
 }
 

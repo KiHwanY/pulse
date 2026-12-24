@@ -27,6 +27,7 @@ import (
 	"github.com/KiHwanY/pulse/internal/ingest"
 	"github.com/KiHwanY/pulse/internal/metric"
 	"github.com/KiHwanY/pulse/internal/notify"
+	"github.com/KiHwanY/pulse/internal/serve"
 	"github.com/KiHwanY/pulse/internal/setting"
 	"github.com/KiHwanY/pulse/internal/storage"
 	"github.com/KiHwanY/pulse/internal/web"
@@ -118,7 +119,7 @@ func run(ctx context.Context, args []string, lookup setting.LookupEnv, stdout, s
 
 	logger := cfg.Log.NewLogger(stderr)
 	logger.Debug("configuration loaded", slog.String("path", path), slog.Any("config", cfg))
-	return serve(ctx, cfg, logger)
+	return runServer(ctx, cfg, logger)
 }
 
 // sendTest는 토큰과 대화 ID가 맞는지 확인한다. 데이터베이스와 포트는 열지
@@ -147,9 +148,9 @@ func newTelegram(cfg config.TelegramConfig) *notify.Telegram {
 // closeTimeout은 저장 마무리와 데이터베이스 닫기를 각각 기다리는 시간이다.
 const closeTimeout = 5 * time.Second
 
-// serve는 저장소, 수집, 두 HTTP 서버를 연결해 실행한다. 데이터베이스를 포트보다
+// runServer는 저장소, 수집, 두 HTTP 서버를 연결해 실행한다. 데이터베이스를 포트보다
 // 먼저 열어 같은 데이터베이스로 두 번 실행하는 것을 막는다.
-func serve(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
+func runServer(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 	started := time.Now()
 	read := func() (time.Time, time.Duration) {
 		now := time.Now()
@@ -162,9 +163,14 @@ func serve(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 	if err := cfg.ValidateHosts(host); err != nil {
 		return configError{fmt.Errorf("invalid configuration:\n%w", err)}
 	}
-	var cert *ingest.Certificate
+	var cert, ingestCert *serve.Certificate // nil이면 TLS를 쓰지 않는다
+	if cfg.Server.TLSCert != "" {
+		if cert, err = serve.LoadCertificate(cfg.Server.TLSCert, cfg.Server.TLSKey, read, logger); err != nil {
+			return configError{fmt.Errorf("server.tls_cert, server.tls_key: %w", err)}
+		}
+	}
 	if cfg.Ingest.Listen != "" && cfg.Ingest.TLSCert != "" {
-		if cert, err = ingest.LoadCertificate(cfg.Ingest.TLSCert, cfg.Ingest.TLSKey, read, logger); err != nil {
+		if ingestCert, err = serve.LoadCertificate(cfg.Ingest.TLSCert, cfg.Ingest.TLSKey, read, logger); err != nil {
 			return configError{fmt.Errorf("ingest.tls_cert, ingest.tls_key: %w", err)}
 		}
 	}
@@ -203,20 +209,21 @@ func serve(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 		RollupRetention: cfg.Storage.RollupRetention,
 		Status:          pipeline.status,
 		Done:            runCtx.Done(),
+		Password:        cfg.Server.Password,
+		AllowedHosts:    cfg.Server.AllowedHosts,
+		Read:            read,
 	})
 	if err != nil {
 		return errors.Join(err, store.Close())
 	}
 
-	dashboard := web.NewServer(cfg.Server.Listen, handler)
-	dashboard.ErrorLog = slog.NewLogLogger(logger.Handler(), slog.LevelWarn)
 	ln, err := listen(ctx, "server.listen", cfg.Server.Listen)
 	if err != nil {
 		return errors.Join(err, store.Close())
 	}
-	servers := []httpServer{{"http", dashboard, ln}}
+	servers := []httpServer{{"http", web.NewServer(handler, read, logger), serve.NewListener(ln, cert)}}
 	if cfg.Ingest.Listen != "" {
-		receiver, err := newIngest(ctx, cfg, pipeline.hosts, cert, read, logger)
+		receiver, err := newIngest(ctx, cfg, pipeline.hosts, ingestCert, read, logger)
 		if err != nil {
 			return errors.Join(err, ln.Close(), store.Close())
 		}
@@ -226,7 +233,8 @@ func serve(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 	received := make(chan struct{})
 	stop := pipeline.start(runCtx, received)
 	logger.Info("server started", slog.String("addr", ln.Addr().String()), slog.String("version", version()),
-		slog.String("host", host), slog.Duration("interval", cfg.Collector.Interval))
+		slog.String("host", host), slog.Duration("interval", cfg.Collector.Interval),
+		slog.Bool("password", cfg.Server.Password.IsSet()), slog.Bool("tls", cert != nil))
 
 	err = runServers(ctx, runCtx, stopAll, servers, cfg.Server.ShutdownTimeout, logger)
 	close(received)
@@ -253,7 +261,7 @@ func listen(ctx context.Context, key, addr string) (net.Listener, error) {
 }
 
 // newIngest는 에이전트의 보고를 받는 서버를 만들고 포트를 연다.
-func newIngest(ctx context.Context, cfg config.Config, registry *hosts.Registry, cert *ingest.Certificate,
+func newIngest(ctx context.Context, cfg config.Config, registry *hosts.Registry, cert *serve.Certificate,
 	read func() (time.Time, time.Duration), logger *slog.Logger,
 ) (httpServer, error) {
 	handler, err := ingest.NewHandler(ingest.Options{Token: cfg.Agent.Token, Hosts: registry, Read: read, Logger: logger})
@@ -266,7 +274,7 @@ func newIngest(ctx context.Context, cfg config.Config, registry *hosts.Registry,
 	}
 	logger.Info("accepting agent reports", slog.String("addr", ln.Addr().String()),
 		slog.Bool("tls", cert != nil), slog.Int("hosts", len(cfg.Ingest.Hosts)))
-	return httpServer{"ingest", ingest.NewServer(handler, read, logger), ingest.NewListener(ln, cert)}, nil
+	return httpServer{"ingest", ingest.NewServer(handler, read, logger), serve.NewListener(ln, cert)}, nil
 }
 
 // runServers는 신호를 받거나 서버 하나가 에러로 끝날 때까지 기다린 뒤, stopAll로
@@ -274,7 +282,7 @@ func newIngest(ctx context.Context, cfg config.Config, registry *hosts.Registry,
 func runServers(signal, runCtx context.Context, stopAll func(), servers []httpServer, timeout time.Duration, logger *slog.Logger) error {
 	done := make(chan error, len(servers))
 	for _, s := range servers {
-		go func() { done <- web.Serve(runCtx, s.name, s.srv, s.ln, timeout, logger) }()
+		go func() { done <- serve.Run(runCtx, s.name, s.srv, s.ln, timeout, logger) }()
 	}
 	var errs []error
 	select {

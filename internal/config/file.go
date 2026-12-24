@@ -11,12 +11,15 @@ import (
 	"go.yaml.in/yaml/v4"
 )
 
-// fileConfig는 YAML 파일의 구조다. 토큰 항목은 일부러 두지 않는다. YAML에
+// fileConfig는 YAML 파일의 구조다. 토큰과 비밀번호 항목은 일부러 두지 않는다. YAML에
 // 적으면 모르는 키로 거부된다.
 type fileConfig struct {
 	Server struct {
-		Listen          *string `yaml:"listen"`
-		ShutdownTimeout *string `yaml:"shutdown_timeout"`
+		Listen          *string  `yaml:"listen"`
+		ShutdownTimeout *string  `yaml:"shutdown_timeout"`
+		AllowedHosts    []string `yaml:"allowed_hosts"`
+		TLSCert         *string  `yaml:"tls_cert"`
+		TLSKey          *string  `yaml:"tls_key"`
 	} `yaml:"server"`
 	Log struct {
 		Level  *string `yaml:"level"`

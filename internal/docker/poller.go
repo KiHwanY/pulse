@@ -21,6 +21,8 @@ const (
 	settleAfter    = time.Minute // 새 컨테이너를 넣기까지 기다리는 시간
 	loopWindow     = 10 * time.Minute
 	loopCount      = 3
+	maxTroubled    = 25 // 먼저 넣는 이상 컨테이너의 수
+	troubleMemory  = 10 * time.Minute
 )
 
 // Options는 Poller의 설정이다. 모든 항목이 필수다.
@@ -42,8 +44,9 @@ type Poller struct {
 	// 아래는 Run의 고루틴만 쓴다.
 	version string // 비어 있으면 다시 확인한다
 	known   map[string]*tracked
-	listed  bool // 목록을 한 번이라도 읽었다
-	offset  int  // 이번에 먼저 읽을 컨테이너의 위치
+	trouble map[string]*trouble // 이름별. 상한을 넘을 때 남길 것을 고른다
+	listed  bool                // 목록을 한 번이라도 읽었다
+	offset  int                 // 이번에 먼저 읽을 컨테이너의 위치
 	warned  bool
 	retryAt time.Duration
 
@@ -76,6 +79,7 @@ func New(o Options) (*Poller, error) {
 		parser:  newParser(),
 		id:      regexp.MustCompile(`^[0-9a-f]{64}$`),
 		known:   map[string]*tracked{},
+		trouble: map[string]*trouble{},
 		status:  collector.ProbeStatus{Name: collector.ProbeDocker, State: metric.StateUnknown},
 	}, nil
 }
@@ -193,20 +197,98 @@ func (p *Poller) fetch(ctx context.Context) ([]summary, error) {
 // candidate는 목록에 넣을 수 있는 컨테이너다.
 type candidate struct {
 	metric.Container
-	id    string
-	track *tracked
+	id      string
+	track   *tracked
+	rank    int
+	beganAt time.Duration // 이상이 생긴 때. rankTroubled일 때만 쓴다
 }
 
-// rank는 상한을 넘을 때 남길 순서다. 예전부터 꺼져 있던 것이 마지막이다.
-func (c candidate) rank() int {
-	switch {
-	case c.State != metric.ContainerExited:
-		return 0
-	case c.Watched:
+// 상한을 넘을 때 남길 순서다. 꺼진 것을 알리려면 이상이 있는 것부터 남겨야 한다.
+// 다만 지우지 않은 실패 컨테이너가 쌓여도 실행 중인 것을 모두 밀어내지는 않게 한다.
+const (
+	rankTroubled = iota // 최대 maxTroubled개
+	rankNormal
+	rankMoreTroubled
+	rankLongExited // 예전부터 꺼져 있던 것
+)
+
+// trouble은 이름 하나의 최근 이상이다. 같은 이름으로 다시 만들어도 이어진다.
+type trouble struct {
+	beganAt, lastAt time.Duration
+	active          bool
+}
+
+// troubled는 지금 이상이 있는지 알려준다. 예전부터 꺼져 있던 것은 빼고 센다.
+func (c candidate) troubled() bool {
+	return c.Watched && c.Failed() || c.Health == metric.HealthUnhealthy
+}
+
+// exited는 꺼졌으면 1이다. 이름이 겹치면 실행 중인 것을 남긴다.
+func (c candidate) exited() int {
+	if c.State == metric.ContainerExited {
 		return 1
-	default:
-		return 2
 	}
+	return 0
+}
+
+// noteTrouble은 이름별로 이상이 생긴 때를 기억한다. 살아난 뒤에도 잠시 기억해
+// 복구를 확인하기 전에 목록에서 빠지지 않게 한다.
+func (p *Poller) noteTrouble(candidates []candidate, now time.Duration) {
+	troubled := map[string]bool{}
+	for _, c := range candidates {
+		if c.troubled() {
+			troubled[c.Name] = true
+		}
+	}
+	for name := range troubled {
+		t := p.trouble[name]
+		if t == nil {
+			t = &trouble{}
+			p.trouble[name] = t
+		}
+		if !t.active {
+			t.active, t.beganAt = true, now
+		}
+		t.lastAt = now
+	}
+	for name, t := range p.trouble {
+		if !troubled[name] {
+			t.active = false
+			if now-t.lastAt > troubleMemory {
+				delete(p.trouble, name)
+			}
+		}
+	}
+}
+
+// arrange는 남길 순서로 정렬하고 겹치는 이름을 뺀다.
+func (p *Poller) arrange(candidates []candidate, now time.Duration) []candidate {
+	p.noteTrouble(candidates, now)
+	for i := range candidates {
+		c := &candidates[i]
+		c.rank = rankNormal
+		if t := p.trouble[c.Name]; t != nil {
+			c.rank, c.beganAt = rankTroubled, t.beganAt
+		} else if c.State == metric.ContainerExited {
+			c.rank = rankLongExited
+		}
+	}
+	order := func(a, b candidate) int {
+		return cmp.Or(cmp.Compare(a.rank, b.rank), cmp.Compare(b.beganAt, a.beganAt), cmp.Compare(a.Name, b.Name),
+			cmp.Compare(a.exited(), b.exited()))
+	}
+	slices.SortFunc(candidates, order)
+	names := map[string]bool{}
+	candidates = slices.DeleteFunc(candidates, func(c candidate) bool {
+		seen := names[c.Name] // 이름을 바꾸는 순간에는 겹칠 수 있다
+		names[c.Name] = true
+		return seen
+	})
+	for i := maxTroubled; i < len(candidates) && candidates[i].rank == rankTroubled; i++ {
+		candidates[i].rank = rankMoreTroubled
+	}
+	slices.SortFunc(candidates, order)
+	return candidates
 }
 
 // choose는 기억을 새 목록에 맞추고, 상태를 보여줄 컨테이너를 고른다. 의도한
@@ -232,10 +314,10 @@ func (p *Poller) choose(items []summary, now collector.Reading) (selected []cand
 		c.Watched = t.watched
 		switch c.State {
 		case metric.ContainerRunning, metric.ContainerPaused, metric.ContainerRestarting:
-			selected = append(selected, candidate{c, item.ID, t})
+			selected = append(selected, candidate{Container: c, id: item.ID, track: t})
 		case metric.ContainerExited:
 			if c.Failed() {
-				selected = append(selected, candidate{c, item.ID, t})
+				selected = append(selected, candidate{Container: c, id: item.ID, track: t})
 			} else {
 				stopped++
 			}
@@ -251,18 +333,10 @@ func (p *Poller) choose(items []summary, now collector.Reading) (selected []cand
 		}
 	}
 
-	slices.SortFunc(selected, func(a, b candidate) int {
-		return cmp.Or(cmp.Compare(a.rank(), b.rank()), cmp.Compare(a.Name, b.Name))
-	})
-	names := map[string]bool{}
-	selected = slices.DeleteFunc(selected, func(c candidate) bool {
-		seen := names[c.Name] // 이름을 바꾸는 순간에는 겹칠 수 있다
-		names[c.Name] = true
-		return seen
-	})
+	selected = p.arrange(selected, now.Mono)
 	if len(selected) > metric.MaxContainers {
 		for _, c := range selected[metric.MaxContainers:] {
-			if c.rank() == 2 {
+			if c.rank == rankLongExited {
 				stopped++
 			} else {
 				omitted++

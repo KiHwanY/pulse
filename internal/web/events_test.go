@@ -21,6 +21,7 @@ import (
 
 	"github.com/KiHwanY/pulse/internal/alert"
 	"github.com/KiHwanY/pulse/internal/metric"
+	"github.com/KiHwanY/pulse/internal/serve"
 	"github.com/KiHwanY/pulse/internal/storage"
 )
 
@@ -128,7 +129,7 @@ func TestEventsSendsChangesAndKeepsAlive(t *testing.T) {
 		if got := w.body.String(); !strings.HasPrefix(got, "retry: 2000\n\nevent: status\ndata: <div") || !strings.HasSuffix(got, "\n\n") {
 			t.Errorf("first bytes = %q", got)
 		}
-		if w.header.Get("Content-Type") != "text/event-stream" || w.header.Get("Cache-Control") != "no-store" {
+		if w.header.Get("Content-Type") != "text/event-stream" || w.header.Get("Cache-Control") != "no-store" || w.header.Get("X-Accel-Buffering") != "no" {
 			t.Errorf("headers = %v", w.header)
 		}
 
@@ -213,7 +214,7 @@ func TestEventsReleasesSlots(t *testing.T) {
 
 		// 읽지 않는 브라우저는 5초 뒤에 끊는다.
 		var blocked []<-chan struct{}
-		for range maxStreams {
+		for range maxStreamsPerClient {
 			_, done := connect(ctx, h, true)
 			blocked = append(blocked, done)
 		}
@@ -235,7 +236,7 @@ func TestEventsReleasesSlots(t *testing.T) {
 		for range 2 {
 			var open []<-chan struct{}
 			round, leaveRound := context.WithCancel(ctx)
-			for range maxStreams {
+			for range maxStreamsPerClient {
 				w, done := connect(round, h, false)
 				synctest.Wait()
 				if w.events() != 1 {
@@ -318,7 +319,7 @@ func TestEventsOnRealServer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv := NewServer("", h)
+	srv := NewServer(h, testRead, slog.New(slog.DiscardHandler))
 	srv.WriteTimeout = 200 * time.Millisecond
 
 	var lc net.ListenConfig
@@ -327,10 +328,10 @@ func TestEventsOnRealServer(t *testing.T) {
 		t.Fatal(err)
 	}
 	served := make(chan error, 1)
-	go func() { served <- Serve(ctx, "http", srv, ln, 5*time.Second, slog.New(slog.DiscardHandler)) }()
+	go func() { served <- serve.Run(ctx, "http", srv, ln, 5*time.Second, slog.New(slog.DiscardHandler)) }()
 
 	var streams []*bufio.Scanner
-	for range maxStreams {
+	for range maxStreamsPerClient {
 		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://"+ln.Addr().String()+"/events", nil)
 		if err != nil {
 			t.Fatal(err)
@@ -364,7 +365,7 @@ func TestEventsOnRealServer(t *testing.T) {
 	began := time.Now()
 	stop()
 	if err := <-served; err != nil {
-		t.Errorf("Serve: %v", err)
+		t.Errorf("Run: %v", err)
 	}
 	if took := time.Since(began); took > 2*time.Second {
 		t.Errorf("shutdown took %s", took)

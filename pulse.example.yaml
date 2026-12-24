@@ -1,7 +1,11 @@
 # pulse.yaml 로 복사해 사용한다. 아래 값은 모두 기본값이다.
-# 토큰은 여기에 적지 않는다. 환경변수(.env.example 참고)로만 받는다.
+# 토큰과 비밀번호는 여기에 적지 않는다. 환경변수(.env.example 참고)로만 받는다.
 server:
-  listen: 127.0.0.1:8080 # 루프백 주소만 허용
+  # 외부에서 접속하는 방법은 README의 "외부에서 접속하기" 참고. 비밀번호는 PULSE_WEB_PASSWORD.
+  listen: 127.0.0.1:8080 # 루프백이 아니면 비밀번호와 아래 세 항목이 모두 필요하다
+  allowed_hosts: [] # 접속할 도메인이나 IP. 최대 10개. 예: [pulse.example.com]. 적으면 비밀번호가 필요하다
+  tls_cert: "" # PEM 파일 경로. 갱신하면 재시작 없이 다시 읽는다. 리버스 프록시를 쓰면 비운다
+  tls_key: ""
   shutdown_timeout: 10s # 1s ~ 60s
 log:
   level: info # debug, info, warn, error

@@ -37,12 +37,16 @@ const (
 	envIngestListen     = "PULSE_INGEST_LISTEN"
 	envIngestTLSCert    = "PULSE_INGEST_TLS_CERT"
 	envIngestTLSKey     = "PULSE_INGEST_TLS_KEY"
+	envTLSCert          = "PULSE_TLS_CERT"
+	envTLSKey           = "PULSE_TLS_KEY"
+	envWebPassword      = "PULSE_WEB_PASSWORD" //nolint:gosec // 비밀번호가 아니라 환경변수 이름이다
 
 	minShutdownTimeout = time.Second
 	maxShutdownTimeout = 60 * time.Second
 	minRetention       = 24 * time.Hour
 	maxRetention       = 336 * time.Hour
 	maxRollupRetention = 366 * 24 * time.Hour
+	maxAllowedHosts    = 10
 
 	// DefaultTelegramAPIURL은 텔레그램의 공식 주소다.
 	DefaultTelegramAPIURL = "https://api.telegram.org"
@@ -62,18 +66,25 @@ type Config struct {
 	Agent     AgentConfig     `json:"agent"`
 }
 
-// ServerConfig는 HTTP 서버 설정이다.
+// ServerConfig는 대시보드 서버의 설정이다.
 type ServerConfig struct {
 	Listen          string
 	ShutdownTimeout time.Duration
+	AllowedHosts    []string // 루프백 외에 받을 Host 이름
+	TLSCert, TLSKey string
+	Password        setting.Secret // 환경변수로만 받는다. 없으면 루프백에서만 연다
 }
 
 // MarshalJSON은 기간을 나노초 숫자 대신 "10s"처럼 출력한다.
 func (c ServerConfig) MarshalJSON() ([]byte, error) {
 	return json.Marshal(struct {
-		Listen          string `json:"listen"`
-		ShutdownTimeout string `json:"shutdown_timeout"`
-	}{c.Listen, c.ShutdownTimeout.String()})
+		Listen          string         `json:"listen"`
+		ShutdownTimeout string         `json:"shutdown_timeout"`
+		AllowedHosts    []string       `json:"allowed_hosts"`
+		TLSCert         string         `json:"tls_cert"`
+		TLSKey          string         `json:"tls_key"`
+		Password        setting.Secret `json:"password"`
+	}{c.Listen, c.ShutdownTimeout.String(), c.AllowedHosts, c.TLSCert, c.TLSKey, c.Password})
 }
 
 // DisplayConfig는 화면 표시 설정이다.
@@ -206,6 +217,9 @@ func Load(path string, lookup setting.LookupEnv) (Config, error) {
 // rawConfig는 검증 전의 문자열 값이다.
 type rawConfig struct {
 	listen          string
+	allowedHosts    []string
+	tlsCert, tlsKey string
+	password        setting.Secret
 	shutdownTimeout string
 	logLevel        string
 	logFormat       string
@@ -227,6 +241,9 @@ type rawConfig struct {
 
 func (r *rawConfig) applyFile(f fileConfig) {
 	override(&r.listen, f.Server.Listen)
+	r.allowedHosts = f.Server.AllowedHosts
+	override(&r.tlsCert, f.Server.TLSCert)
+	override(&r.tlsKey, f.Server.TLSKey)
 	override(&r.shutdownTimeout, f.Server.ShutdownTimeout)
 	override(&r.logLevel, f.Log.Level)
 	override(&r.logFormat, f.Log.Format)
@@ -253,6 +270,8 @@ func override(dst, src *string) {
 func (r *rawConfig) applyEnv(lookup setting.LookupEnv) {
 	for key, dst := range map[string]*string{
 		envListen:                  &r.listen,
+		envTLSCert:                 &r.tlsCert,
+		envTLSKey:                  &r.tlsKey,
 		envShutdownTimeout:         &r.shutdownTimeout,
 		setting.EnvLogLevel:        &r.logLevel,
 		setting.EnvLogFormat:       &r.logFormat,
@@ -278,17 +297,16 @@ func (r *rawConfig) applyEnv(lookup setting.LookupEnv) {
 	if value, ok := lookup(envTelegramChatID); ok {
 		r.telegramChatID = setting.NewSecret(value)
 	}
+	if value, ok := lookup(envWebPassword); ok {
+		r.password = setting.NewSecret(value)
+	}
 	if value, ok := lookup(setting.EnvAgentToken); ok {
 		r.agentToken = setting.NewSecret(value)
 	}
 }
 
 func (r *rawConfig) validate() (Config, error) {
-	var errs []error
-
-	if err := validateListen(r.listen); err != nil {
-		errs = append(errs, fmt.Errorf("server.listen (%s): %w", envListen, err))
-	}
+	errs := r.validateServer()
 
 	timeout, err := time.ParseDuration(r.shutdownTimeout)
 	if err != nil || timeout < minShutdownTimeout || timeout > maxShutdownTimeout {
@@ -345,7 +363,10 @@ func (r *rawConfig) validate() (Config, error) {
 		return Config{}, errors.Join(errs...)
 	}
 	return Config{
-		Server:    ServerConfig{Listen: r.listen, ShutdownTimeout: timeout},
+		Server: ServerConfig{
+			Listen: r.listen, ShutdownTimeout: timeout, AllowedHosts: append([]string{}, r.allowedHosts...),
+			TLSCert: r.tlsCert, TLSKey: r.tlsKey, Password: r.password,
+		},
 		Log:       log,
 		Display:   DisplayConfig{Timezone: r.timezone, Location: location},
 		Collector: CollectorConfig{Interval: interval, Host: r.hostName},
@@ -513,22 +534,78 @@ func (c Config) ValidateHosts(local string) error {
 	return errors.Join(errs...)
 }
 
-// validateListen은 루프백 주소만 허용한다. 대시보드 인증이 생기는 6단계까지
-// 외부에 노출되지 않게 하기 위해서다.
-func validateListen(listen string) error {
+// validateServer는 비밀번호가 평문으로 네트워크에 나가거나, 비밀번호 없이 외부에서
+// 볼 수 있는 설정을 막는다.
+func (r *rawConfig) validateServer() []error {
+	var errs []error
+	external, err := parseListen(r.listen)
+	if err != nil {
+		errs = append(errs, fmt.Errorf("server.listen (%s): %w", envListen, err))
+	}
+	if external && r.tlsCert == "" && r.tlsKey == "" {
+		errs = append(errs, fmt.Errorf("server.listen (%s): needs server.tls_cert (%s) and server.tls_key (%s) unless it is a loopback address", envListen, envTLSCert, envTLSKey))
+	}
+	if external && len(r.allowedHosts) == 0 {
+		errs = append(errs, fmt.Errorf("server.listen (%s): needs server.allowed_hosts unless it is a loopback address", envListen))
+	}
+	if (external || len(r.allowedHosts) > 0) && !r.password.IsSet() {
+		errs = append(errs, fmt.Errorf("server.password (%s): is required when the dashboard can be reached from other computers", envWebPassword))
+	}
+	if (r.tlsCert == "") != (r.tlsKey == "") {
+		errs = append(errs, fmt.Errorf("server.tls_cert (%s), server.tls_key (%s): must be set together", envTLSCert, envTLSKey))
+	}
+	if r.password.IsSet() {
+		if !regexp.MustCompile(`^[!-~]{16,128}$`).MatchString(r.password.Reveal()) {
+			errs = append(errs, fmt.Errorf("server.password (%s): must be 16 to 128 ASCII characters without spaces (for example from: openssl rand -hex 16)", envWebPassword))
+		}
+		// 에이전트를 설치한 서버는 모두 토큰을 갖고 있다.
+		if r.password.Reveal() == r.agentToken.Reveal() {
+			errs = append(errs, fmt.Errorf("server.password (%s): must not be the same as %s", envWebPassword, setting.EnvAgentToken))
+		}
+	}
+	return append(errs, validateAllowedHosts(r.allowedHosts)...)
+}
+
+func validateAllowedHosts(names []string) []error {
+	if len(names) > maxAllowedHosts {
+		return []error{fmt.Errorf("server.allowed_hosts: must have at most %d names", maxAllowedHosts)}
+	}
+	const label = `[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?`
+	domain := regexp.MustCompile(`^` + label + `(\.` + label + `)*$`)
+	var errs []error
+	seen := map[string]bool{}
+	for i, name := range names {
+		key := strings.ToLower(name)
+		addr, err := netip.ParseAddr(name)
+		if err == nil {
+			key = addr.Unmap().String() // IPv6은 같은 주소를 여러 방법으로 적을 수 있다
+		}
+		if isIP := err == nil && addr.Zone() == ""; !isIP && (len(name) > 253 || !domain.MatchString(name)) {
+			errs = append(errs, fmt.Errorf("server.allowed_hosts[%d]: must be a domain name or an IP address, without http://, a port or *", i))
+		} else if seen[key] {
+			errs = append(errs, fmt.Errorf("server.allowed_hosts[%d]: is already in the list", i))
+		}
+		seen[key] = true
+	}
+	return errs
+}
+
+// parseListen은 다른 컴퓨터에서 닿을 수 있는 주소인지 알려준다. 이름은 다른 곳으로
+// 해석될 수 있어 localhost만 받는다.
+func parseListen(listen string) (external bool, err error) {
 	host, port, err := net.SplitHostPort(listen)
 	if err != nil {
-		return errors.New("must be in host:port form")
+		return false, errors.New("must be in IP:port form")
 	}
 	if _, err := strconv.ParseUint(port, 10, 16); err != nil {
-		return errors.New("port must be a number between 0 and 65535")
+		return false, errors.New("port must be a number between 0 and 65535")
 	}
 	if host == "localhost" {
-		return nil
+		return false, nil
 	}
 	addr, err := netip.ParseAddr(host)
-	if err != nil || !addr.Unmap().IsLoopback() {
-		return errors.New("must be a loopback address such as 127.0.0.1 (the dashboard has no authentication yet)")
+	if err != nil {
+		return false, errors.New("must be in IP:port form, or localhost:port")
 	}
-	return nil
+	return !addr.Unmap().IsLoopback(), nil
 }

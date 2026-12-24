@@ -411,24 +411,163 @@ func TestPollerDetectsRestartAfterEmptyStats(t *testing.T) {
 	})
 }
 
-// 상한을 넘으면 실행 중인 것, 보던 중에 꺼진 것, 예전부터 꺼져 있던 것 순서로
+// 상한을 넘으면 이상이 생긴 것, 실행 중인 것, 예전부터 꺼져 있던 것 순서로
 // 남긴다.
 func TestPollerLimitOrder(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := &fakeDocker{}
-		items := []item{running(60, "z-died"), exited(61, "a-old", 1)}
-		for i := range metric.MaxContainers - 1 {
+		sick := running(62, "z-sick")
+		sick.Status = "Up 1 minute (unhealthy)"
+		items := []item{running(60, "z-died"), exited(61, "a-old", 1), sick}
+		for i := range metric.MaxContainers {
+			items = append(items, running(i+1, fmt.Sprintf("m%02d", i)))
+		}
+		f.set(items...)
+		p, _ := start(t, f)
+		check := func(when string, omitted int, in, out []string) {
+			t.Helper()
+			time.Sleep(interval)
+			_, c := p.Status()
+			got := "," + names(c) + ","
+			for _, name := range in {
+				if !strings.Contains(got, ","+name+",") {
+					t.Errorf("%s: %s is missing in %s", when, name, got)
+				}
+			}
+			for _, name := range out {
+				if strings.Contains(got, ","+name+",") {
+					t.Errorf("%s: %s is in %s", when, name, got)
+				}
+			}
+			if len(c.List) != metric.MaxContainers || c.Stopped != 1 || c.Omitted != omitted {
+				t.Errorf("%s: %d containers, stopped %d, omitted %d", when, len(c.List), c.Stopped, c.Omitted)
+			}
+		}
+		check("start", 2, []string{"z-sick", "m48"}, []string{"z-died", "a-old", "m49"})
+		items[0] = exited(60, "z-died", 1)
+		f.set(items...)
+		check("died", 2, []string{"z-sick", "z-died", "m47"}, []string{"a-old", "m48"})
+
+		// 다시 살아나도 10분 동안은 남아 복구를 알릴 수 있다.
+		items[0] = running(60, "z-died")
+		f.set(items...)
+		time.Sleep(troubleMemory - interval)
+		check("recovered ten minutes ago", 2, []string{"z-died"}, []string{"m48"})
+		check("recovered longer ago", 2, []string{"m48"}, []string{"z-died"})
+	})
+}
+
+// 이상이 있는 것은 늦게 생긴 것부터 25개까지만 먼저 남긴다.
+func TestPollerLimitsTroubled(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := &fakeDocker{}
+		var items []item
+		for i := range 30 {
+			items = append(items, running(i+1, fmt.Sprintf("a%02d", i)))
+		}
+		for i := range 30 {
+			items = append(items, running(i+101, fmt.Sprintf("m%02d", i)))
+		}
+		f.set(items...)
+		p, _ := start(t, f)
+		time.Sleep(interval)
+		for _, i := range []int{29, 28} { // 이름과 반대 순서로 꺼진다
+			items[i] = exited(i+1, items[i].Names[0][1:], 1)
+			f.set(items...)
+			time.Sleep(interval)
+		}
+		for i := range 28 {
+			items[i] = exited(i+1, items[i].Names[0][1:], 1)
+		}
+		f.set(items...)
+		time.Sleep(interval)
+		_, c := p.Status()
+		var want []string
+		for i := range 25 {
+			want = append(want, fmt.Sprintf("a%02d", i))
+		}
+		for i := range 25 {
+			want = append(want, fmt.Sprintf("m%02d", i))
+		}
+		if got := names(c); got != strings.Join(want, ",") || c.Omitted != 10 || c.Stopped != 0 {
+			t.Errorf("containers = %s, omitted %d, stopped %d", got, c.Omitted, c.Stopped)
+		}
+	})
+}
+
+// 정상인 것이 적으면 25개를 넘는 이상도 남은 자리에 들어간다. 먼저 생긴 이상이
+// 밀려난다.
+func TestPollerFillsWithOlderTroubles(t *testing.T) {
+	p, _ := newPoller(t, &fakeDocker{})
+	var cs []candidate
+	for i := range 27 {
+		name := fmt.Sprintf("a%02d", i)
+		cs = append(cs, candidate{Container: metric.Container{Name: name, State: metric.ContainerExited, ExitCode: 1, Watched: true}})
+		p.trouble[name] = &trouble{beganAt: time.Duration(i), active: true}
+	}
+	cs = append(cs, candidate{Container: metric.Container{Name: "ok", State: metric.ContainerRunning}},
+		candidate{Container: metric.Container{Name: "old", State: metric.ContainerExited, ExitCode: 1}})
+	var got []string
+	for _, c := range p.arrange(cs, time.Minute) {
+		got = append(got, c.Name)
+	}
+	if text := strings.Join(got, ","); !strings.HasPrefix(text, "a26,a25,") || !strings.HasSuffix(text, ",a02,ok,a01,a00,old") {
+		t.Errorf("order = %s", text)
+	}
+}
+
+// 살아났다가 다시 꺼지면 새 이상으로 보고 맨 앞에 둔다. 이름이 겹치면 실행
+// 중인 것을 남긴다.
+func TestPollerTroubleBeginsAgain(t *testing.T) {
+	p, _ := newPoller(t, &fakeDocker{})
+	see := func(at time.Duration, states map[string]string) string {
+		var cs []candidate
+		for _, name := range []string{"a", "b"} {
+			cs = append(cs, candidate{Container: metric.Container{Name: name, State: states[name], ExitCode: 1, Watched: true}})
+		}
+		var got []string
+		for _, c := range p.arrange(cs, at) {
+			got = append(got, c.Name)
+		}
+		return strings.Join(got, ",")
+	}
+	const up, down = metric.ContainerRunning, metric.ContainerExited
+	for i, tt := range []struct{ a, b, want string }{{down, up, "a,b"}, {down, down, "b,a"}, {up, down, "b,a"}, {down, down, "a,b"}} {
+		if got := see(time.Duration(i)*time.Minute, map[string]string{"a": tt.a, "b": tt.b}); got != tt.want {
+			t.Errorf("step %d: order = %s, want %s", i, got, tt.want)
+		}
+	}
+	same := []candidate{
+		{Container: metric.Container{Name: "a", State: down, ExitCode: 1, Watched: true}},
+		{Container: metric.Container{Name: "a", State: up}},
+	}
+	if got := p.arrange(same, 5*time.Minute); len(got) != 1 || got[0].State != up {
+		t.Errorf("same name = %+v", got)
+	}
+}
+
+// 같은 이름으로 다시 만들면 이상을 이어서 기억한다.
+func TestPollerTroubleFollowsTheName(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := &fakeDocker{}
+		items := []item{running(60, "z-web")}
+		for i := range metric.MaxContainers {
 			items = append(items, running(i+1, fmt.Sprintf("m%02d", i)))
 		}
 		f.set(items...)
 		p, _ := start(t, f)
 		time.Sleep(interval)
-		items[0] = exited(60, "z-died", 1)
+		items[0] = exited(60, "z-web", 1)
 		f.set(items...)
 		time.Sleep(interval)
-		_, c := p.Status()
-		if got := names(c); len(c.List) != metric.MaxContainers || !strings.Contains(got, "z-died") || strings.Contains(got, "a-old") || c.Stopped != 1 || c.Omitted != 0 {
-			t.Errorf("containers = %s, stopped %d, omitted %d", got, c.Stopped, c.Omitted)
+		items[0] = running(70, "z-web")
+		f.set(items...)
+		time.Sleep(settleAfter + interval)
+		if _, c := p.Status(); !strings.HasSuffix(names(c), ",z-web") || c.List[49].State != metric.ContainerRunning {
+			t.Errorf("containers = %s", names(c))
+		}
+		if len(p.trouble) != 1 {
+			t.Errorf("%d names are remembered", len(p.trouble))
 		}
 	})
 }

@@ -15,6 +15,7 @@ import (
 
 	"github.com/KiHwanY/pulse/internal/alert"
 	"github.com/KiHwanY/pulse/internal/hosts"
+	"github.com/KiHwanY/pulse/internal/setting"
 	"github.com/KiHwanY/pulse/internal/storage"
 )
 
@@ -45,7 +46,9 @@ func (d StatusData) host(name string) (hosts.Status, error) {
 	return hosts.Status{}, errHostNotFound
 }
 
-// Deps는 핸들러가 쓰는 의존성이다. 모든 항목이 필수다.
+const healthPath = "/healthz" // 비밀번호 없이 연다. 외부 감시 도구가 쓴다
+
+// Deps는 핸들러가 쓰는 의존성이다. Password와 AllowedHosts만 비워도 된다.
 type Deps struct {
 	Logger          *slog.Logger
 	Static          fs.FS            // /static/ 으로 제공할 파일
@@ -56,31 +59,34 @@ type Deps struct {
 	RollupRetention time.Duration // 요약 보존 기간. 이보다 긴 기간은 화면에 내놓지 않는다
 	Status          func() StatusData
 	Done            <-chan struct{} // 닫히면 실시간 연결을 끝낸다
+	Password        setting.Secret  // 비어 있으면 인증하지 않는다. config가 외부 접속과의 조합을 막는다
+	AllowedHosts    []string        // 루프백 외에 받을 Host 이름
+	Read            func() (wall time.Time, mono time.Duration)
 }
 
 type handler struct {
 	Deps
 	startedAt time.Time
 	queries   chan struct{} // 동시 조회 수를 제한한다
-	streams   chan struct{} // 실시간 연결 수를 제한한다
+	streams   streamSlots
 }
 
 // NewHandler는 모든 경로를 등록한 핸들러를 만든다. 가동 시간은 이 호출
 // 시점부터 센다.
 func NewHandler(d Deps) (http.Handler, error) {
 	if d.Logger == nil || d.Static == nil || d.Location == nil || d.Now == nil ||
-		d.Store == nil || d.Status == nil || d.Done == nil || d.Retention <= 0 || d.RollupRetention <= 0 {
+		d.Store == nil || d.Status == nil || d.Done == nil || d.Read == nil || d.Retention <= 0 || d.RollupRetention <= 0 {
 		return nil, errors.New("web: all dependencies are required")
 	}
 	h := &handler{
 		Deps:      d,
 		startedAt: d.Now(),
 		queries:   make(chan struct{}, maxConcurrentQueries),
-		streams:   make(chan struct{}, maxStreams),
+		streams:   streamSlots{held: map[client]int{}},
 	}
 
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /healthz", h.healthz)
+	mux.HandleFunc("GET "+healthPath, h.healthz)
 	mux.HandleFunc("GET /{$}", h.index)
 	mux.HandleFunc("GET /fragments/status", h.statusFragment)
 	mux.HandleFunc("GET /events", h.events)
@@ -90,7 +96,11 @@ func NewHandler(d Deps) (http.Handler, error) {
 	mux.HandleFunc("GET /api/v1/containers", h.apiContainers)
 	mux.HandleFunc("GET /api/v1/hosts", h.apiHosts)
 	mux.Handle("GET /static/", http.StripPrefix("/static/", withoutListing(http.FileServerFS(d.Static))))
-	return securityHeaders(requireLocalHost(mux)), nil
+	var next http.Handler = mux
+	if d.Password.IsSet() {
+		next = h.requirePassword(mux)
+	}
+	return securityHeaders(requireKnownHost(d.AllowedHosts, next)), nil
 }
 
 func securityHeaders(next http.Handler) http.Handler {

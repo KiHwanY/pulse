@@ -15,9 +15,6 @@ import (
 )
 
 const (
-	// 브라우저는 HTTP/1.1에서 주소당 6개까지만 연결한다. 실시간 연결이 모두
-	// 차지하면 차트를 조회할 수 없으므로 2개를 남긴다.
-	maxStreams         = 4
 	streamPoll         = time.Second
 	streamKeepAlive    = 15 * time.Second
 	streamWriteTimeout = 5 * time.Second
@@ -36,17 +33,17 @@ func (h *handler) events(w http.ResponseWriter, r *http.Request) {
 		failPage(w, err)
 		return
 	}
-	select {
-	case h.streams <- struct{}{}:
-		defer func() { <-h.streams }()
-	default:
+	from := clientOf(r)
+	if !h.streams.take(from) {
 		w.Header().Set("Retry-After", "5")
 		http.Error(w, "too many live connections", http.StatusServiceUnavailable)
 		return
 	}
+	defer h.streams.release(from)
 
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Accel-Buffering", "no") // nginx가 이벤트를 모아 두지 않게 한다
 	if r.Method == http.MethodHead {
 		return
 	}

@@ -1,4 +1,4 @@
-package web
+package serve
 
 import (
 	"bytes"
@@ -50,7 +50,7 @@ func startServer(t *testing.T, shutdownTimeout time.Duration) *serverFixture {
 	f.stop = cancel
 	t.Cleanup(cancel)
 	go func() {
-		f.done <- Serve(ctx, "http", NewServer("", handler), ln, shutdownTimeout, slog.New(slog.NewTextHandler(f.logs, nil)))
+		f.done <- Run(ctx, "http", &http.Server{Handler: handler, ReadHeaderTimeout: time.Second}, ln, shutdownTimeout, slog.New(slog.NewTextHandler(f.logs, nil)))
 	}()
 	return f
 }
@@ -61,7 +61,7 @@ func (f *serverFixture) waitDone(t *testing.T) error {
 	case err := <-f.done:
 		return err
 	case <-time.After(5 * time.Second):
-		t.Fatal("Serve did not return")
+		t.Fatal("Run did not return")
 		return nil
 	}
 }
@@ -90,7 +90,7 @@ func (f *serverFixture) get(ctx context.Context) <-chan result {
 	return out
 }
 
-func TestServeFinishesInFlightRequest(t *testing.T) {
+func TestRunFinishesInFlightRequest(t *testing.T) {
 	f := startServer(t, 5*time.Second)
 	response := f.get(t.Context())
 	<-f.entered
@@ -98,7 +98,7 @@ func TestServeFinishesInFlightRequest(t *testing.T) {
 	f.stop()
 	select {
 	case err := <-f.done:
-		t.Fatalf("Serve returned before the request finished: %v", err)
+		t.Fatalf("Run returned before the request finished: %v", err)
 	case <-time.After(100 * time.Millisecond):
 	}
 	close(f.release)
@@ -107,14 +107,14 @@ func TestServeFinishesInFlightRequest(t *testing.T) {
 		t.Errorf("in-flight request: body=%q err=%v", r.body, r.err)
 	}
 	if err := f.waitDone(t); err != nil {
-		t.Errorf("Serve: %v", err)
+		t.Errorf("Run: %v", err)
 	}
 	if !strings.Contains(f.logs.String(), "http server stopped") {
 		t.Errorf("logs do not name the stopped server: %s", f.logs)
 	}
 }
 
-func TestServeForcesCloseAfterTimeout(t *testing.T) {
+func TestRunForcesCloseAfterTimeout(t *testing.T) {
 	f := startServer(t, 50*time.Millisecond)
 	defer close(f.release)
 	response := f.get(t.Context())
@@ -122,7 +122,7 @@ func TestServeForcesCloseAfterTimeout(t *testing.T) {
 
 	f.stop()
 	if err := f.waitDone(t); !errors.Is(err, context.DeadlineExceeded) {
-		t.Errorf("Serve = %v, want deadline exceeded", err)
+		t.Errorf("Run = %v, want deadline exceeded", err)
 	}
 	if r := <-response; r.err == nil {
 		t.Error("connection was not closed")
@@ -132,7 +132,7 @@ func TestServeForcesCloseAfterTimeout(t *testing.T) {
 	}
 }
 
-func TestServeReturnsListenerError(t *testing.T) {
+func TestRunReturnsListenerError(t *testing.T) {
 	var lc net.ListenConfig
 	ln, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
 	if err != nil {
@@ -141,14 +141,14 @@ func TestServeReturnsListenerError(t *testing.T) {
 	if err := ln.Close(); err != nil {
 		t.Fatal(err)
 	}
-	err = Serve(t.Context(), "http", NewServer("", http.NotFoundHandler()), ln, time.Second, slog.New(slog.DiscardHandler))
+	err = Run(t.Context(), "http", &http.Server{Handler: http.NotFoundHandler(), ReadHeaderTimeout: time.Second}, ln, time.Second, slog.New(slog.DiscardHandler))
 	if !errors.Is(err, net.ErrClosed) {
-		t.Errorf("Serve = %v, want net.ErrClosed", err)
+		t.Errorf("Run = %v, want net.ErrClosed", err)
 	}
 }
 
 // 요청을 보내지 않은 연결이 종료를 늦추지 않아야 한다.
-func TestServeClosesUnusedConnections(t *testing.T) {
+func TestRunClosesUnusedConnections(t *testing.T) {
 	f := startServer(t, time.Second)
 	var d net.Dialer
 	conn, err := d.DialContext(t.Context(), "tcp", strings.TrimPrefix(f.url, "http://"))
@@ -164,6 +164,6 @@ func TestServeClosesUnusedConnections(t *testing.T) {
 	}
 	f.stop()
 	if err := f.waitDone(t); err != nil {
-		t.Errorf("Serve: %v", err)
+		t.Errorf("Run: %v", err)
 	}
 }

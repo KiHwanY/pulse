@@ -364,6 +364,76 @@ func TestLoadIngest(t *testing.T) {
 	}
 }
 
+func TestLoadServerAccess(t *testing.T) {
+	const password, token = "test-secret-web-0123456789", "test-secret-agent-token-0123456789ab"
+	const external = "listen: 0.0.0.0:8443, tls_cert: SECRET-a, tls_key: SECRET-b, allowed_hosts: [pulse.example.com]"
+	var many []string
+	for i := range maxAllowedHosts + 1 {
+		many = append(many, fmt.Sprintf("SECRET%d.test", i))
+	}
+	tests := []struct {
+		name, yaml string
+		env        map[string]string // PULSE_WEB_PASSWORD는 따로 적지 않으면 password다
+		wantTexts  []string          // 비어 있으면 성공
+	}{
+		{"loopback without password", "", map[string]string{envWebPassword: ""}, nil},
+		{"loopback with password", "", nil, nil},
+		{"loopback with certificate", "tls_cert: a, tls_key: b", map[string]string{envWebPassword: ""}, nil},
+		{"behind a proxy", "allowed_hosts: [pulse.example.com, 192.0.2.1, '2001:db8::1', a-b.c]", nil, nil},
+		{"external", external, nil, nil},
+		{"external from env", "allowed_hosts: [a.test]", map[string]string{envListen: "[::]:8443", envTLSCert: "a", envTLSKey: "b"}, nil},
+		{"shortest password", "", map[string]string{envWebPassword: strings.Repeat("a", 16)}, nil},
+		{"longest password", "", map[string]string{envWebPassword: strings.Repeat("~", 128)}, nil},
+
+		{"external without password", external, map[string]string{envWebPassword: ""}, []string{envWebPassword}},
+		{"external without certificate", "listen: 0.0.0.0:8443, allowed_hosts: [a.test]", nil, []string{"server.tls_cert"}},
+		{"external without names", "listen: 0.0.0.0:8443, tls_cert: a, tls_key: b", nil, []string{"server.allowed_hosts"}},
+		{"external with nothing", "listen: 192.0.2.1:8443", map[string]string{envWebPassword: ""}, []string{"server.tls_cert", "server.allowed_hosts", envWebPassword}},
+		{"mapped external address", "listen: '[::ffff:192.0.2.1]:8443'", nil, []string{"server.tls_cert"}},
+		{"names without password", "allowed_hosts: [SECRET.test]", map[string]string{envWebPassword: ""}, []string{envWebPassword}},
+		{"certificate only", "tls_cert: SECRET", nil, []string{"server.tls_cert"}},
+		{"key only", "", map[string]string{envTLSKey: "SECRET"}, []string{"server.tls_key"}},
+		{"short password", "", map[string]string{envWebPassword: "SECRET-89012345"}, []string{envWebPassword}},
+		{"long password", "", map[string]string{envWebPassword: "SECRET" + strings.Repeat("a", 123)}, []string{envWebPassword}},
+		{"password with space", "", map[string]string{envWebPassword: "SECRET 0123456789"}, []string{envWebPassword}},
+		{"password with line break", "", map[string]string{envWebPassword: "SECRET0123456789\n"}, []string{envWebPassword}},
+		{"password not ascii", "", map[string]string{envWebPassword: strings.Repeat("비", 20)}, []string{envWebPassword}},
+		{"password is the agent token", "", map[string]string{envWebPassword: token}, []string{envWebPassword, setting.EnvAgentToken}},
+		{"wildcard", "allowed_hosts: ['*']", nil, []string{"server.allowed_hosts[0]"}},
+		{"name with port", "allowed_hosts: [a.test, 'SECRET.test:80']", nil, []string{"server.allowed_hosts[1]"}},
+		{"url", "allowed_hosts: ['http://SECRET.test']", nil, []string{"server.allowed_hosts[0]"}},
+		{"empty name", "allowed_hosts: ['']", nil, []string{"server.allowed_hosts[0]"}},
+		{"address with zone", "allowed_hosts: ['fe80::1%SECRET']", nil, []string{"server.allowed_hosts[0]"}},
+		{"long name", "allowed_hosts: [" + strings.Repeat("a.", 126) + "aa]", nil, []string{"server.allowed_hosts[0]"}},
+		{"same name", "allowed_hosts: [secret.test, SECRET.test]", nil, []string{"server.allowed_hosts[1]"}},
+		{"same address", "allowed_hosts: ['2001:db8::1', '2001:DB8:0::1']", nil, []string{"server.allowed_hosts[1]"}},
+		{"too many names", "allowed_hosts: [" + strings.Join(many, ", ") + "]", nil, []string{"server.allowed_hosts"}},
+		{"password in yaml", "password: SECRET", nil, []string{`unknown key "password"`}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			env := map[string]string{envWebPassword: password, setting.EnvAgentToken: token}
+			maps.Copy(env, tt.env)
+			cfg, err := Load(writeConfig(t, "server: {"+tt.yaml+"}\n"), envFrom(env))
+			if len(tt.wantTexts) == 0 {
+				if err != nil {
+					t.Fatal(err)
+				}
+				out, err := json.Marshal(cfg)
+				if err != nil || env[envWebPassword] != "" && (strings.Contains(string(out), env[envWebPassword]) || cfg.Server.Password.Reveal() != env[envWebPassword]) {
+					t.Errorf("config = %s, %v", out, err)
+				}
+				return
+			}
+			for _, want := range tt.wantTexts {
+				if err == nil || !strings.Contains(err.Error(), want) || strings.Contains(err.Error(), "SECRET") || strings.Contains(err.Error(), token) {
+					t.Errorf("error = %v, want it to name %s without the value", err, want)
+				}
+			}
+		})
+	}
+}
+
 func TestLoadDocker(t *testing.T) {
 	load := func(yaml string, env map[string]string) (Config, error) {
 		t.Helper()

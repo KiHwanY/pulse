@@ -17,6 +17,7 @@ import (
 
 	"github.com/KiHwanY/pulse/internal/hosts"
 	"github.com/KiHwanY/pulse/internal/report"
+	"github.com/KiHwanY/pulse/internal/serve"
 	"github.com/KiHwanY/pulse/internal/setting"
 )
 
@@ -24,7 +25,6 @@ const (
 	maxConcurrent = 8
 	maxPerHost    = 2  // 에이전트는 하나씩 보낸다. 끊긴 요청이 아직 남아 있을 때를 위해 하나 더 둔다
 	burst         = 10 // 1초에 1회씩 채워지고 여기까지 모인다
-	logEvery      = time.Minute
 
 	busySeconds = 1 // 잠깐 바쁜 경우의 Retry-After
 	fullSeconds = 5 // 저장이 밀린 경우의 Retry-After
@@ -44,7 +44,7 @@ type handler struct {
 	slots  chan struct{} // 동시에 처리하는 보고 수를 제한한다
 	limits limits
 
-	badToken, notListed *throttle
+	badToken, notListed *serve.Throttle
 }
 
 // NewHandler는 보고를 받는 핸들러를 만든다.
@@ -57,8 +57,8 @@ func NewHandler(o Options) (http.Handler, error) {
 		token:     sha256.Sum256([]byte(o.Token.Reveal())),
 		slots:     make(chan struct{}, maxConcurrent),
 		limits:    limits{buckets: map[string]*bucket{}},
-		badToken:  &throttle{read: o.Read},
-		notListed: &throttle{read: o.Read},
+		badToken:  serve.NewThrottle(o.Read),
+		notListed: serve.NewThrottle(o.Read),
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST "+report.Path("{host}"), h.report)
@@ -69,7 +69,7 @@ func NewHandler(o Options) (http.Handler, error) {
 // 통과한 뒤에만 읽는다.
 func (h *handler) report(w http.ResponseWriter, r *http.Request) {
 	if !h.authorized(r) {
-		if skipped, ok := h.badToken.allow(); ok {
+		if skipped, ok := h.badToken.Allow(); ok {
 			h.Logger.WarnContext(r.Context(), "report refused: wrong or missing agent token",
 				slog.String("remote", remoteIP(r.RemoteAddr)), slog.Int("skipped", skipped))
 		}
@@ -82,7 +82,7 @@ func (h *handler) report(w http.ResponseWriter, r *http.Request) {
 		if setting.ValidateHostName(name) != nil {
 			name = "(invalid name)"
 		}
-		if skipped, ok := h.notListed.allow(); ok {
+		if skipped, ok := h.notListed.Allow(); ok {
 			h.Logger.WarnContext(r.Context(), "report refused: host is not in ingest.hosts",
 				slog.String("host", name), slog.String("remote", remoteIP(r.RemoteAddr)), slog.Int("skipped", skipped))
 		}
@@ -220,28 +220,4 @@ func (l *limits) take(name string, mono time.Duration) bool {
 	}
 	b.tokens--
 	return true
-}
-
-// throttle은 같은 로그를 1분에 한 줄로 줄인다.
-type throttle struct {
-	read func() (time.Time, time.Duration)
-
-	mu      sync.Mutex
-	started bool
-	last    time.Duration
-	skipped int
-}
-
-// allow가 true면 기록할 차례다. skipped는 그동안 줄인 횟수다.
-func (t *throttle) allow() (skipped int, ok bool) {
-	_, mono := t.read()
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if t.started && mono-t.last < logEvery {
-		t.skipped++
-		return 0, false
-	}
-	skipped = t.skipped
-	t.started, t.last, t.skipped = true, mono, 0
-	return skipped, true
 }
