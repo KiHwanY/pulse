@@ -189,8 +189,17 @@ td span.value {
   white-space: nowrap;
 }
 
-/* 좁은 화면에서는 이름과 상태만 남긴다. 값은 호스트를 고르면 나온다. */
+caption span,
+thead span {
+  color: var(--muted);
+  font-size: 0.9rem;
+  font-weight: normal;
+}
+
+/* 좁은 화면에서는 이름과 상태만 남긴다. 값은 호스트를 고르면 나온다. 컨테이너는
+   메모리의 상한만 뺀다. */
 @media (max-width: 480px) {
+  table.containers .limit,
   table.hosts .value,
   table.hosts thead th:nth-child(n + 3) {
     display: none;

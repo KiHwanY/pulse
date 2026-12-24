@@ -10,6 +10,7 @@ import (
 	"errors"
 	"io"
 	"math"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -50,7 +51,15 @@ type Report struct {
 	IntervalSeconds int         `json:"interval_seconds"`
 	SentAt          time.Time   `json:"sent_at"`
 	Collectors      []Collector `json:"collectors"` // 보내는 시점의 상태
-	Batches         []Batch     `json:"batches"`    // 아직 보내지 못한 배치. 비어 있을 수 있다
+	Docker          *Docker     `json:"docker,omitempty"`
+	Batches         []Batch     `json:"batches"` // 아직 보내지 못한 배치. 비어 있을 수 있다
+}
+
+// Docker는 컨테이너의 상태다. Docker를 켜지 않은 호스트는 보내지 않는다.
+// Collectors에 넣으면 4단계 서버가 모르는 이름이라며 보고 전체를 거부한다.
+type Docker struct {
+	Collector Collector `json:"collector"`
+	metric.Containers
 }
 
 // Collector는 수집 항목 하나의 상태다.
@@ -67,6 +76,9 @@ type Collector struct {
 type Batch struct {
 	At      int64    `json:"at"` // Unix 초
 	Samples []Sample `json:"samples"`
+	// 컨테이너 지표만 담는다. Samples에 넣으면 4단계 서버가 개수 때문에 보고
+	// 전체를 거부한다.
+	ContainerSamples []Sample `json:"container_samples,omitempty"`
 }
 
 // Sample은 값 하나다.
@@ -83,22 +95,33 @@ type Result struct {
 	Reason   string `json:"reason"`
 }
 
-// New는 수집기의 상태와 배치로 보고를 만든다.
-func New(instance string, interval time.Duration, sentAt time.Time, probes []collector.ProbeStatus, batches []metric.Batch) Report {
+// New는 수집기의 상태와 배치로 보고를 만든다. probes에 docker가 있을 때만
+// containers를 보낸다.
+func New(instance string, interval time.Duration, sentAt time.Time, probes []collector.ProbeStatus, containers metric.Containers, batches []metric.Batch) Report {
 	r := Report{
 		Instance: instance, IntervalSeconds: int(interval / time.Second), SentAt: sentAt.UTC(),
 		Collectors: make([]Collector, 0, len(probes)), Batches: make([]Batch, 0, len(batches)),
 	}
 	for _, p := range probes {
+		if p.Name == collector.ProbeDocker {
+			containers.List = append([]metric.Container{}, containers.List...) // null 대신 []로 보낸다
+			r.Docker = &Docker{Collector(p), containers}
+			continue
+		}
 		r.Collectors = append(r.Collectors, Collector(p))
 	}
 	for _, b := range batches {
-		samples := make([]Sample, 0, len(b.Samples))
+		out := Batch{At: b.At.Unix(), Samples: make([]Sample, 0, len(b.Samples))}
 		for i := range b.Samples {
 			s := &b.Samples[i]
-			samples = append(samples, Sample{Metric: s.Metric, Label: s.Label, Value: &s.Value})
+			sample := Sample{Metric: s.Metric, Label: s.Label, Value: &s.Value}
+			if metric.IsContainer(s.Metric) {
+				out.ContainerSamples = append(out.ContainerSamples, sample)
+			} else {
+				out.Samples = append(out.Samples, sample)
+			}
 		}
-		r.Batches = append(r.Batches, Batch{At: b.At.Unix(), Samples: samples})
+		r.Batches = append(r.Batches, out)
 	}
 	return r
 }
@@ -106,21 +129,35 @@ func New(instance string, interval time.Duration, sentAt time.Time, probes []col
 // Interval은 에이전트의 수집 주기다.
 func (r Report) Interval() time.Duration { return time.Duration(r.IntervalSeconds) * time.Second }
 
-// Probes는 수집 상태를 수집기의 타입으로 바꾼다.
+// Probes는 수집 상태를 수집기의 타입으로 바꾼다. Docker를 켠 호스트면 docker가
+// 마지막에 있다.
 func (r Report) Probes() []collector.ProbeStatus {
-	out := make([]collector.ProbeStatus, 0, len(r.Collectors))
+	out := make([]collector.ProbeStatus, 0, len(r.Collectors)+1)
 	for _, c := range r.Collectors {
 		out = append(out, collector.ProbeStatus(c))
+	}
+	if r.Docker != nil {
+		out = append(out, collector.ProbeStatus(r.Docker.Collector))
 	}
 	return out
 }
 
+// Containers는 컨테이너의 상태다. Docker를 켜지 않은 호스트면 비어 있다.
+func (r Report) Containers() metric.Containers {
+	if r.Docker == nil {
+		return metric.Containers{}
+	}
+	return r.Docker.Containers
+}
+
 // ForHost는 배치를 host의 것으로 바꾼다. 모르는 지표는 뺀다.
 func (b Batch) ForHost(host string) metric.Batch {
-	out := metric.Batch{Host: host, At: time.Unix(b.At, 0).UTC(), Samples: make([]metric.Sample, 0, len(b.Samples))}
-	for _, s := range b.Samples {
-		if _, known := collector.Unit(s.Metric); known {
-			out.Samples = append(out.Samples, metric.Sample{Metric: s.Metric, Label: s.Label, Value: *s.Value})
+	out := metric.Batch{Host: host, At: time.Unix(b.At, 0).UTC(), Samples: make([]metric.Sample, 0, len(b.Samples)+len(b.ContainerSamples))}
+	for _, list := range [][]Sample{b.Samples, b.ContainerSamples} {
+		for _, s := range list {
+			if _, known := collector.Unit(s.Metric); known {
+				out.Samples = append(out.Samples, metric.Sample{Metric: s.Metric, Label: s.Label, Value: *s.Value})
+			}
 		}
 	}
 	return out
@@ -152,10 +189,15 @@ func (r Report) validate() error {
 	}
 	names := map[string]bool{}
 	for _, c := range r.Collectors {
-		if names[c.Name] || !c.valid() {
+		if names[c.Name] || !c.valid() || !c.validReason("timeout", "stuck", "error") {
 			return errors.New("collectors: invalid or duplicate entry")
 		}
 		names[c.Name] = true
+	}
+	if r.Docker != nil {
+		if err := r.Docker.validate(); err != nil {
+			return err
+		}
 	}
 	if len(r.Batches) > MaxBatches {
 		return errors.New("batches: too many")
@@ -177,17 +219,38 @@ func (c Collector) valid() bool {
 			return false
 		}
 	}
+	return c.validStatus()
+}
+
+func (c Collector) validReason(allowed ...string) bool {
+	return c.Reason == "" || slices.Contains(allowed, c.Reason)
+}
+
+func (c Collector) validStatus() bool {
 	switch c.State {
 	case metric.StateUnknown, metric.StateUp, metric.StateDown:
 	default:
 		return false
 	}
-	switch c.Reason {
-	case "", "timeout", "stuck", "error":
-	default:
-		return false
-	}
 	return c.ConsecutiveFailures >= 0 && printableTime(c.LastAttempt) && printableTime(c.LastSuccess)
+}
+
+func (d Docker) validate() error {
+	c := d.Collector
+	if c.Name != collector.ProbeDocker || !c.validStatus() || !c.validReason("not_found", "permission", "refused", "timeout", "unsupported", "error") {
+		return errors.New("docker.collector: invalid entry")
+	}
+	if len(d.List) > metric.MaxContainers || d.Stopped < 0 || d.Omitted < 0 {
+		return errors.New("docker: too many containers or invalid count")
+	}
+	names := map[string]bool{}
+	for _, v := range d.List {
+		if names[v.Name] || !v.Valid() {
+			return errors.New("docker.containers: invalid or duplicate entry")
+		}
+		names[v.Name] = true
+	}
+	return nil
 }
 
 // printableTime은 UTC로 바꿔도 JSON으로 쓸 수 있는 시각인지 알려준다. zero는
@@ -198,12 +261,20 @@ func printableTime(t time.Time) bool {
 }
 
 func (b Batch) validate() error {
-	if len(b.Samples) > maxSamples {
+	if len(b.Samples) > maxSamples || len(b.ContainerSamples) > metric.MaxContainerSamples {
 		return errors.New("batches: too many samples")
 	}
+	if err := validateSamples(b.Samples, false); err != nil {
+		return err
+	}
+	return validateSamples(b.ContainerSamples, true)
+}
+
+// validateSamples의 container는 컨테이너 지표만 담는 목록인지다.
+func validateSamples(samples []Sample, container bool) error {
 	type key struct{ metric, label string }
-	seen := make(map[key]bool, len(b.Samples))
-	for _, s := range b.Samples {
+	seen := make(map[key]bool, len(samples))
+	for _, s := range samples {
 		k := key{s.Metric, s.Label}
 		switch {
 		case s.Value == nil || math.IsNaN(*s.Value) || *s.Value < 0 || *s.Value > maxValue:
@@ -212,6 +283,8 @@ func (b Batch) validate() error {
 			return errors.New("batches: duplicate sample")
 		case len(s.Label) > maxLabel || !utf8.ValidString(s.Label):
 			return errors.New("batches: invalid label")
+		case metric.IsContainer(s.Metric) != container || container && !metric.ValidContainerName(s.Label):
+			return errors.New("batches: container metrics and names must match the list")
 		}
 		if _, known := collector.Unit(s.Metric); known && collector.HasLabel(s.Metric) != (s.Label != "") {
 			return errors.New("batches: label does not match the metric")

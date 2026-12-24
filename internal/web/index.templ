@@ -48,7 +48,7 @@ templ indexPage(page pageView) {
 								@navLink(link)
 							}
 						</nav>
-						if len(page.Disks)+len(page.Networks) > 0 {
+						if len(page.Disks)+len(page.Networks)+len(page.Containers) > 0 {
 							<form method="get" action="/">
 								<input type="hidden" name="range" value={ page.Range }/>
 								if page.HostParam != "" {
@@ -56,6 +56,7 @@ templ indexPage(page pageView) {
 								}
 								@choiceField("디스크", "disk", page.Disks)
 								@choiceField("네트워크", "net", page.Networks)
+								@choiceField("컨테이너", "container", page.Containers)
 								<button type="submit">적용</button>
 							</form>
 						}
@@ -185,6 +186,34 @@ templ statusSection(s statusView) {
 					}
 				</tbody>
 			</table>
+		}
+		if s.Containers.Shown {
+			<table class="containers">
+				<caption>컨테이너 <span>{ s.Containers.Summary }</span></caption>
+				if len(s.Containers.Rows) > 0 {
+					<thead>
+						<tr><th scope="col">이름</th><th scope="col">상태</th><th scope="col">CPU <span>호스트 전체 대비</span></th><th scope="col">메모리</th></tr>
+					</thead>
+					<tbody>
+						for _, c := range s.Containers.Rows {
+							<tr>
+								<th scope="row">{ c.Name }</th>
+								<td>{ c.State }</td>
+								<td class="value">{ c.CPU }</td>
+								<td>
+									<span class="value">{ c.Memory }</span>
+									if c.Limit != "" {
+										<span class="limit">{ c.Limit }</span>
+									}
+								</td>
+							</tr>
+						}
+					</tbody>
+				}
+			</table>
+			if s.Containers.Omitted != "" {
+				<p>{ s.Containers.Omitted }</p>
+			}
 		}
 		<dl>
 			for _, p := range s.Probes {

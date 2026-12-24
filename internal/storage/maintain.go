@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"go.etcd.io/bbolt"
+
+	"github.com/KiHwanY/pulse/internal/metric"
 )
 
 // settleDelay는 블록이 끝난 뒤 정리하기까지 늦은 배치를 기다리는 시간이다.
@@ -85,6 +87,9 @@ func (b *Bolt) Maintain(ctx context.Context, r MaintainRequest) (bool, error) {
 	maps.Copy(b.names.series, raised)
 	for _, key := range next.series {
 		delete(b.names.series, key)
+		if c := b.containers[key.Host]; c != nil && metric.IsContainer(key.Metric) {
+			delete(c.last, key.Label)
+		}
 	}
 	b.mu.Unlock()
 	next, err = b.nextJob(ctx, r)

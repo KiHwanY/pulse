@@ -45,9 +45,11 @@ func newFixture(t *testing.T) *fixture {
 	f := &fixture{t: t, wall: time.Date(2026, 12, 23, 5, 0, 0, 0, time.UTC), mono: time.Hour}
 	r, err := New(Options{
 		Local: "main", Interval: 10 * time.Second, Names: []string{"web-1", "web-2"},
-		Probes: func() []collector.ProbeStatus { return []collector.ProbeStatus{{Name: "cpu", State: metric.StateUp}} },
-		Read:   func() (time.Time, time.Duration) { return f.wall, f.mono },
-		Queue:  &f.queue, Logger: slog.New(slog.NewTextHandler(&f.log, nil)),
+		Probes: func() ([]collector.ProbeStatus, metric.Containers) {
+			return []collector.ProbeStatus{{Name: "cpu", State: metric.StateUp}}, metric.Containers{}
+		},
+		Read:  func() (time.Time, time.Duration) { return f.wall, f.mono },
+		Queue: &f.queue, Logger: slog.New(slog.NewTextHandler(&f.log, nil)),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -66,7 +68,7 @@ func (f *fixture) send(instance string, interval, skew time.Duration, ages ...ti
 	for _, age := range ages {
 		batches = append(batches, metric.Batch{At: now.Add(-age), Samples: []metric.Sample{{Metric: collector.MetricCPUUsage, Value: age.Seconds()}}})
 	}
-	return f.Accept("web-1", report.New(instance, interval, now, []collector.ProbeStatus{{Name: "swap", State: metric.StateDown}}, batches))
+	return f.Accept("web-1", report.New(instance, interval, now, []collector.ProbeStatus{{Name: "swap", State: metric.StateDown}}, metric.Containers{}, batches))
 }
 
 func (f *fixture) web1() Status { return f.Snapshot()[1] }
@@ -105,6 +107,30 @@ func TestHostsState(t *testing.T) {
 	if len(all) != 3 || all[0].Name != "main" || !all[0].Local || all[0].State != metric.StateUp || all[0].Collectors[0].Name != "cpu" ||
 		all[1].Interval != time.Minute || all[1].Collectors[0].Name != "swap" || all[2].State != metric.StateDown || !all[2].LastSeen.IsZero() {
 		t.Errorf("snapshot = %+v", all)
+	}
+}
+
+func TestHostsContainers(t *testing.T) {
+	f := newFixture(t)
+	probes := []collector.ProbeStatus{{Name: "cpu", State: metric.StateUp}, {Name: collector.ProbeDocker, State: metric.StateUp}}
+	list := metric.Containers{List: []metric.Container{{Name: "web", State: metric.ContainerRunning}}, Stopped: 2}
+	batch := metric.Batch{At: f.wall, Samples: []metric.Sample{{Metric: collector.MetricCPUUsage, Value: 1}, {Metric: collector.MetricContainerCPU, Label: "web", Value: 2}}}
+	if _, err := f.Accept("web-1", report.New(first, 10*time.Second, f.wall, probes, list, []metric.Batch{batch})); err != nil {
+		t.Fatal(err)
+	}
+	s := f.web1()
+	if docker, ok := s.Docker(); !ok || docker.State != metric.StateUp || len(s.Containers.List) != 1 || s.Containers.Stopped != 2 {
+		t.Errorf("status = %+v", s)
+	}
+	// 호스트 지표와 컨테이너 지표가 배치 하나로 저장된다.
+	if len(f.queue.saved) != 1 || len(f.queue.saved[0].Samples) != 2 {
+		t.Errorf("saved = %+v", f.queue.saved)
+	}
+	if _, err := f.send(first, 10*time.Second, 0); err != nil { // Docker를 끄고 다시 시작했다
+		t.Fatal(err)
+	}
+	if _, ok := f.web1().Docker(); ok || len(f.web1().Containers.List) != 0 {
+		t.Error("containers remain after docker was turned off")
 	}
 }
 

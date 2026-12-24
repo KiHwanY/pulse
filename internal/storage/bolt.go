@@ -26,8 +26,9 @@ import (
 
 const (
 	lockTimeout = time.Second
-	maxSeries   = 4096
+	maxSeries   = 8192
 	// 한 호스트가 라벨을 계속 바꿔도 다른 호스트의 새 시계열을 막지 못하게 한다.
+	// 호스트 지표와 컨테이너 지표를 따로 센다.
 	maxHostSeries = 256
 )
 
@@ -35,11 +36,12 @@ const (
 type Bolt struct {
 	db *bbolt.DB
 
-	writeMu sync.Mutex // Append와 Maintain을 한 번에 하나로 제한하고 아래 둘을 보호한다
+	writeMu sync.Mutex // Append와 Maintain을 한 번에 하나로 제한하고 아래 셋을 보호한다
 	stale   bool       // 커밋 결과가 불확실해 이름표를 다시 읽어야 한다
 	// 이 시각 앞의 블록은 모두 요약이 있다. 저장하지 않으므로 열 때마다 처음부터
 	// 확인한다. 이전 버전으로 되돌린 동안 빠진 요약도 그렇게 찾는다.
 	rolledUpTo int64
+	containers map[string]*containerNames // 호스트별
 
 	mu    sync.RWMutex // names를 보호한다
 	names nameTable
@@ -86,7 +88,7 @@ func OpenBolt(path string) (*Bolt, error) {
 		}
 		return nil, fmt.Errorf("open database: %w", withoutPath(err))
 	}
-	b := &Bolt{db: db}
+	b := &Bolt{db: db, containers: map[string]*containerNames{}}
 	if err := b.initialize(); err != nil {
 		return nil, errors.Join(err, withoutPath(db.Close()))
 	}
@@ -327,6 +329,9 @@ func (b *Bolt) Append(ctx context.Context, batches []Batch) (AppendResult, error
 	}
 
 	b.mu.Lock()
+	for key := range a.removed {
+		delete(b.names.series, key)
+	}
 	maps.Copy(b.names.hosts, a.newHosts)
 	maps.Copy(b.names.series, a.newSeries)
 	maps.Copy(b.names.series, a.touched)
@@ -342,20 +347,25 @@ type appender struct {
 	newHosts              map[string]uint32
 	newSeries             map[SeriesKey]seriesInfo
 	touched               map[SeriesKey]seriesInfo // last_day를 바꾼 기존 시계열
-	perHost               map[string]int           // 호스트별 시계열 수. 새 시계열이 생길 때만 센다
-	dropped               map[string]int           // 호스트별
+	removed               map[SeriesKey]bool       // 밀어낸 기존 시계열
+	containers            map[string]*containerNames
+	total                 int                 // 아래와 함께 새 시계열이 생길 때만 센다
+	perGroup              map[seriesGroup]int // nil이면 아직 세지 않았다
+	dropped               map[string]int      // 호스트별
 }
 
 func (b *Bolt) newAppender(tx *bbolt.Tx) *appender {
 	a := &appender{
-		names:     b.names,
-		hosts:     tx.Bucket([]byte(bucketHost)),
-		series:    tx.Bucket([]byte(bucketSeries)),
-		recent:    tx.Bucket([]byte(bucketRecent)),
-		newHosts:  map[string]uint32{},
-		newSeries: map[SeriesKey]seriesInfo{},
-		touched:   map[SeriesKey]seriesInfo{},
-		dropped:   map[string]int{},
+		names:      b.names,
+		hosts:      tx.Bucket([]byte(bucketHost)),
+		series:     tx.Bucket([]byte(bucketSeries)),
+		recent:     tx.Bucket([]byte(bucketRecent)),
+		newHosts:   map[string]uint32{},
+		newSeries:  map[SeriesKey]seriesInfo{},
+		touched:    map[SeriesKey]seriesInfo{},
+		removed:    map[SeriesKey]bool{},
+		containers: b.containers,
+		dropped:    map[string]int{},
 	}
 	// 키가 늘어나는 순서로만 들어오므로 페이지를 꽉 채운다.
 	a.recent.FillPercent = 1.0
@@ -365,6 +375,7 @@ func (b *Bolt) newAppender(tx *bbolt.Tx) *appender {
 func (a *appender) add(batch Batch) error {
 	values := make(map[uint32]float64, len(batch.Samples))
 	day := batch.At.Unix() / daySeconds
+	a.touchContainers(batch)
 	for _, s := range batch.Samples {
 		// UTF-8이 아닌 이름은 JSON으로 저장하면 바뀌어 다시 찾을 수 없다.
 		if math.IsNaN(s.Value) || math.IsInf(s.Value, 0) || !utf8.ValidString(s.Metric) || !utf8.ValidString(s.Label) {
@@ -429,7 +440,7 @@ func (a *appender) find(key SeriesKey) (info seriesInfo, changed map[SeriesKey]s
 		return info, a.touched, true
 	}
 	info, ok = a.names.series[key]
-	return info, a.touched, ok
+	return info, a.touched, ok && !a.removed[key]
 }
 
 // seriesID는 시계열의 ID를 찾거나 만들고, 날이 바뀌었으면 마지막 날을 적는다.
@@ -449,14 +460,8 @@ func (a *appender) seriesID(key SeriesKey, day int64) (id uint32, ok bool, err e
 		}
 		return info.id, true, nil
 	}
-	if a.perHost == nil {
-		a.perHost = map[string]int{}
-		for k := range a.names.series {
-			a.perHost[k.Host]++
-		}
-	}
-	if len(a.names.series)+len(a.newSeries) >= maxSeries || a.perHost[key.Host] >= maxHostSeries {
-		return 0, false, nil
+	if ok, err := a.hasRoom(key); err != nil || !ok {
+		return 0, false, err
 	}
 	hostID, err := a.hostID(key.Host)
 	if err != nil {
@@ -470,7 +475,10 @@ func (a *appender) seriesID(key SeriesKey, day int64) (id uint32, ok bool, err e
 		return 0, false, err
 	}
 	a.newSeries[key] = seriesInfo{id, day}
-	a.perHost[key.Host]++
+	a.count(key, 1)
+	if c := a.containers[key.Host]; c != nil && metric.IsContainer(key.Metric) {
+		c.last[key.Label] = max(c.last[key.Label], c.now)
+	}
 	return id, true, nil
 }
 

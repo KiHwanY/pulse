@@ -117,6 +117,8 @@ func (m *Manager) timingFor(h *hostState, k key) (timing, bool) {
 			return h.failureTiming(failureHold), local
 		case nameDown:
 			return h.failureTiming(downHold), !local
+		case nameContainer:
+			return h.failureTiming(containerHold), !slices.Contains(m.Muted, k.label)
 		}
 		return timing{}, false
 	}

@@ -12,9 +12,9 @@ type Reading struct {
 	Mono time.Duration // 프로세스 시작 기준 단조 시계
 }
 
-// steady는 두 시각 사이의 차이로 속도를 계산해도 되는지 알려준다. 절전이나
+// Steady는 두 시각 사이의 차이로 속도를 계산해도 되는지 알려준다. 절전이나
 // 시계 변경, 긴 수집 공백 뒤에는 false다.
-func steady(prev, cur Reading, interval time.Duration) bool {
+func Steady(prev, cur Reading, interval time.Duration) bool {
 	wall, mono := cur.Wall.Sub(prev.Wall), cur.Mono-prev.Mono
 	return wall > 0 && mono > 0 && wall <= 3*interval && (wall-mono).Abs() <= interval/2
 }
@@ -30,7 +30,7 @@ func (r *cpuRate) next(at Reading, times CPUTimes, interval time.Duration) (perc
 	prev := *r
 	*r = cpuRate{true, at, times}
 	total := times.Total - prev.times.Total
-	if !prev.ready || !steady(prev.at, at, interval) || total <= 0 {
+	if !prev.ready || !Steady(prev.at, at, interval) || total <= 0 {
 		return 0, false
 	}
 	// iowait는 줄어들 수 있어 결과가 범위를 벗어날 수 있다.
@@ -50,7 +50,7 @@ func (r *netRate) next(at Reading, counters []NetCounter, interval time.Duration
 	for _, c := range counters {
 		r.counters[c.Name] = c
 	}
-	if prev.counters == nil || !steady(prev.at, at, interval) {
+	if prev.counters == nil || !Steady(prev.at, at, interval) {
 		return nil
 	}
 

@@ -40,8 +40,12 @@ type fileConfig struct {
 		TLSCert *string  `yaml:"tls_cert"`
 		TLSKey  *string  `yaml:"tls_key"`
 	} `yaml:"ingest"`
+	Docker struct {
+		Socket *string `yaml:"socket"`
+	} `yaml:"docker"`
 	Alerts struct {
-		Rules *[]fileRule `yaml:"rules"` // 비우면 nil, []면 빈 목록이다
+		Rules          *[]fileRule `yaml:"rules"` // 비우면 nil, []면 빈 목록이다
+		MuteContainers []string    `yaml:"mute_containers"`
 	} `yaml:"alerts"`
 }
 

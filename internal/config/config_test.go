@@ -364,6 +364,48 @@ func TestLoadIngest(t *testing.T) {
 	}
 }
 
+func TestLoadDocker(t *testing.T) {
+	load := func(yaml string, env map[string]string) (Config, error) {
+		t.Helper()
+		path := filepath.Join(t.TempDir(), "pulse.yaml")
+		if err := os.WriteFile(path, []byte(yaml), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return Load(path, func(key string) (string, bool) { v, ok := env[key]; return v, ok })
+	}
+	cfg, err := load("log: {level: info}", nil)
+	if err != nil || cfg.Docker.Socket != "" || len(cfg.Alerts.MuteContainers) != 0 {
+		t.Errorf("default = %+v, %v; want docker off", cfg.Docker, err)
+	}
+	const yaml = "docker: {socket: /var/run/docker.sock}\nalerts: {mute_containers: [backup-job, web_1]}"
+	cfg, err = load(yaml, nil)
+	if err != nil || cfg.Docker.Socket != "/var/run/docker.sock" || len(cfg.Alerts.MuteContainers) != 2 || len(cfg.Alerts.Rules) == 0 {
+		t.Errorf("config = %+v, %v", cfg, err)
+	}
+	cfg, err = load(yaml, map[string]string{setting.EnvDockerSocket: "/run/other.sock"})
+	if err != nil || cfg.Docker.Socket != "/run/other.sock" {
+		t.Errorf("env override = %+v, %v", cfg.Docker, err)
+	}
+
+	many := make([]string, 101)
+	for i := range many {
+		many[i] = fmt.Sprintf("c%d", i)
+	}
+	for yaml, key := range map[string]string{
+		"docker: {socket: 'unix:///hidden'}":                            "docker.socket",
+		"docker: {socket: 'tcp://hidden:2375'}":                         "docker.socket",
+		"docker: {socket: hidden.sock}":                                 "docker.socket",
+		"docker: {socket: /hidden" + strings.Repeat("a", 100) + "}":     "docker.socket",
+		"alerts: {mute_containers: [ok, 'hidden name']}":                "alerts.mute_containers[1]",
+		"alerts: {mute_containers: [hidden, hidden]}":                   "alerts.mute_containers[1]",
+		"alerts: {mute_containers: [" + strings.Join(many, ", ") + "]}": "alerts.mute_containers",
+	} {
+		if _, err := load(yaml, nil); err == nil || !strings.Contains(err.Error(), key) || strings.Contains(err.Error(), "hidden") {
+			t.Errorf("%s: error = %v", yaml, err)
+		}
+	}
+}
+
 func TestValidateHosts(t *testing.T) {
 	cfg := Config{
 		Ingest: IngestConfig{Hosts: []string{"web-1", "web-2"}},

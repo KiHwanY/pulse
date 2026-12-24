@@ -20,7 +20,7 @@ import (
 
 const (
 	evaluateEvery = time.Second
-	maxTargets    = 400 // 호스트마다 따로 센다
+	maxTargets    = 1100 // 호스트마다 따로 센다. 규칙 20개 × 컨테이너 50개와 나머지가 모두 들어간다
 	maxOutbox     = 500
 
 	// 수집과 저장의 실패는 규칙과 관계없이 늘 알린다. 수집이 죽으면 임계값
@@ -29,10 +29,13 @@ const (
 	failureCooldown = 4 * time.Hour
 	downHold        = 2 * time.Minute // 일반적인 재부팅은 알리지 않는다
 
-	nameCollect = "수집 실패"
-	nameStorage = "저장 실패"
-	nameStall   = "수집 멈춤"
-	nameDown    = "호스트 응답 없음"
+	containerHold = 2 * time.Minute // 재배포는 알리지 않는다
+
+	nameCollect   = "수집 실패"
+	nameStorage   = "저장 실패"
+	nameStall     = "수집 멈춤"
+	nameDown      = "호스트 응답 없음"
+	nameContainer = "컨테이너 이상"
 
 	diskPrefix = "disk:"
 )
@@ -51,9 +54,11 @@ type Input struct {
 	Storage storage.WriterStatus
 }
 
-// Options는 Manager의 설정이다. Sender와 Missing, Saved를 빼고 모두 필수다.
+// Options는 Manager의 설정이다. Muted, Sender, Missing, Saved를 빼고 모두
+// 필수다.
 type Options struct {
 	Rules    []Rule
+	Muted    []string // 꺼지거나 이상해도 알리지 않는 컨테이너. 임계값 규칙에는 쓰지 않는다
 	Location *time.Location
 	Input    func() Input
 	Read     func() (wall time.Time, mono time.Duration)
@@ -277,6 +282,7 @@ func (m *Manager) evaluateHost(h *hostState, s hosts.Status, now moment) {
 		h.observeMissing(m, now, func(k key) bool { return k.metric != "" })
 	}
 	m.evaluateCollection(h, s, now)
+	m.evaluateContainers(h, s, now)
 }
 
 // observeMissing은 고른 대상에 값이 없다고 알린다. 알림이 생기지 않으므로
@@ -344,15 +350,18 @@ func (m *Manager) evaluateRules(h *hostState, s hosts.Status, now moment) {
 		}
 		for _, k := range h.sortedKeys() {
 			if k.name == r.Name && k.metric == r.Metric && !present[k.label] {
-				m.observe(now, h, k, sighting{seen: absence(s.Collectors, k)})
+				m.observe(now, h, k, sighting{seen: absence(s, k)})
 			}
 		}
 	}
 }
 
 // absence는 배치에 값이 없는 이유가 대상이 사라진 것인지 구별한다.
-func absence(probes []collector.ProbeStatus, k key) observation {
-	owner := ""
+func absence(s hosts.Status, k key) observation {
+	if metric.IsContainer(k.metric) {
+		return containerAbsence(s, k.label)
+	}
+	probes, owner := s.Collectors, ""
 	switch group, _, _ := strings.Cut(k.metric, "."); group {
 	case "disk":
 		if slices.ContainsFunc(probes, func(p collector.ProbeStatus) bool { return p.Name == diskPrefix+k.label }) {
@@ -382,7 +391,7 @@ func (m *Manager) evaluateCollection(h *hostState, s hosts.Status, now moment) {
 	for _, p := range s.Collectors {
 		listed[p.Name] = true
 		m.observe(now, h, key{name: nameCollect, label: p.Name},
-			sighting{seen: stateObservation(p.State), timing: h.failureTiming(failureHold), condition: probeCause(p.Reason)})
+			sighting{seen: stateObservation(p.State), timing: h.failureTiming(failureHold), condition: ProbeCause(p.Reason)})
 	}
 	for _, k := range h.sortedKeys() {
 		if k.name == nameCollect && k.metric == "" && !listed[k.label] {
@@ -428,12 +437,21 @@ func stateObservation(s metric.State) observation {
 	}
 }
 
-func probeCause(reason string) string {
+// ProbeCause는 수집이 실패한 원인을 사람이 읽는 말로 바꾼다.
+func ProbeCause(reason string) string {
 	switch reason {
 	case "timeout":
 		return "시간 초과"
 	case "stuck":
 		return "응답 없음"
+	case "not_found":
+		return "소켓이 없음"
+	case "permission":
+		return "소켓을 읽을 권한이 없음"
+	case "refused":
+		return "Docker가 실행 중이 아님"
+	case "unsupported":
+		return "지원하지 않는 버전"
 	default:
 		return "읽기 오류"
 	}

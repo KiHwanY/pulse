@@ -20,6 +20,7 @@ const (
 	EnvLogFormat       = "PULSE_LOG_FORMAT"
 	EnvCollectInterval = "PULSE_COLLECT_INTERVAL"
 	EnvHostName        = "PULSE_HOST_NAME"
+	EnvDockerSocket    = "PULSE_DOCKER_SOCKET"
 	EnvAgentToken      = "PULSE_AGENT_TOKEN" //nolint:gosec // 토큰이 아니라 환경변수 이름이다
 )
 
@@ -74,6 +75,16 @@ func (l Log) NewLogger(w io.Writer) *slog.Logger {
 		return slog.New(slog.NewJSONHandler(w, opts))
 	}
 	return slog.New(slog.NewTextHandler(w, opts))
+}
+
+// ValidateDockerSocket은 소켓의 경로를 검사한다. 파일이 있는지는 보지 않는다.
+// Docker보다 Pulse가 먼저 뜰 수 있다. 빈 값은 끈 것이다.
+func ValidateDockerSocket(path string) error {
+	const longest = 103 // macOS의 유닉스 소켓 한계
+	if path != "" && (!strings.HasPrefix(path, "/") || len(path) > longest || strings.ContainsRune(path, 0)) {
+		return errors.New("must be an absolute path of at most 103 bytes, without unix:// or tcp://")
+	}
+	return nil
 }
 
 // ParseInterval은 수집 주기를 읽는다. 잘못된 값이면 에러와 함께 0을 반환한다.

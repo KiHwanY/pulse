@@ -88,7 +88,7 @@ func (f *fixture) useHosts(t *testing.T, names ...string) {
 	var err error
 	f.hosts, err = hosts.New(hosts.Options{
 		Local: "main", Interval: 10 * time.Second, Names: names, Read: f.read, Queue: &f.queue, Logger: f.logger,
-		Probes: func() []collector.ProbeStatus { return nil },
+		Probes: func() ([]collector.ProbeStatus, metric.Containers) { return nil, metric.Containers{} },
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -102,7 +102,7 @@ func (f *fixture) useHosts(t *testing.T, names ...string) {
 func (f *fixture) body(t *testing.T, instance string) string {
 	t.Helper()
 	wall, _ := f.read()
-	data, err := json.Marshal(report.New(instance, 10*time.Second, wall, nil,
+	data, err := json.Marshal(report.New(instance, 10*time.Second, wall, nil, metric.Containers{},
 		[]metric.Batch{{At: wall, Samples: []metric.Sample{{Metric: collector.MetricCPUUsage, Value: 1}}}}))
 	if err != nil {
 		t.Fatal(err)

@@ -16,6 +16,7 @@ import (
 	"github.com/KiHwanY/pulse/internal/alert"
 	"github.com/KiHwanY/pulse/internal/collector"
 	"github.com/KiHwanY/pulse/internal/hosts"
+	"github.com/KiHwanY/pulse/internal/metric"
 	"github.com/KiHwanY/pulse/internal/storage"
 )
 
@@ -49,6 +50,7 @@ type statusView struct {
 	Metrics    []metricView
 	Disks      []metricView
 	Networks   []metricView // Value는 수신, Detail은 송신
+	Containers containersView
 	Probes     []metricView // Name과 State만 쓴다
 	Storage    string
 	Rules      string // 알림 규칙
@@ -127,12 +129,14 @@ func buildStatusView(data StatusData, name string, now, startedAt time.Time, loc
 	}
 	v.Disks = b.diskViews()
 	v.Networks = b.networkViews()
+	v.Containers = b.containersView()
 	v.Probes = []metricView{ // 경고로 바꾸기 전의 수집 상태다
 		{Name: "CPU", State: v.Metrics[0].State},
 		{Name: "메모리", State: v.Metrics[1].State},
 		{Name: "스왑", State: v.Metrics[2].State},
 		{Name: "네트워크", State: b.stateText("network", b.hasNetworkValue())},
 		{Name: "디스크 목록", State: b.stateText("disk", true)},
+		{Name: "Docker", State: b.dockerText()},
 	}
 	for i, group := range []string{"cpu.", "mem.", "swap."} {
 		b.markAlert(&v.Metrics[i], group, "")
@@ -248,12 +252,9 @@ func (b *statusBuilder) stateText(probe string, hasValue bool) string {
 	case !b.online():
 		return "확인 중"
 	case p.State == storage.StateDown:
-		text := "실패: 읽기 오류"
-		switch p.Reason {
-		case "timeout":
-			text = "실패: 시간 초과"
-		case "stuck":
-			text = "실패: 응답 없음(이전 호출이 끝나지 않음)"
+		text := "실패: " + alert.ProbeCause(p.Reason)
+		if p.Reason == "stuck" {
+			text += "(이전 호출이 끝나지 않음)"
 		}
 		if !p.LastSuccess.IsZero() {
 			text += " · 마지막 성공 " + b.clock(p.LastSuccess)
@@ -525,6 +526,7 @@ type pageView struct {
 	Range           string
 	Ranges          []rangeLink
 	Disks, Networks []choice
+	Containers      []choice
 	Charts          []chartView
 	Status          statusView
 }
@@ -554,7 +556,13 @@ type chartSeries struct {
 	Peak   bool   `json:"peak"` // 긴 구간에서는 최대값도 그린다
 }
 
-type pageParams struct{ span, disk, net, host string }
+type pageParams struct{ span, disk, net, container, host string }
+
+// chart는 차트 하나다. unit은 percent, bytes(초당), size(바이트)다.
+type chart struct {
+	title, unit string
+	series      []chartSeries
+}
 
 type pageRange struct {
 	name, label string
@@ -578,11 +586,11 @@ func rangeSeconds(name string) (int64, bool) {
 }
 
 func parsePage(rawQuery string) (pageParams, error) {
-	params, err := parseParams(rawQuery, "range", "disk", "net", "host")
+	params, err := parseParams(rawQuery, "range", "disk", "net", "container", "host")
 	if err != nil {
 		return pageParams{}, err
 	}
-	p := pageParams{span: "1h", disk: params["disk"], net: params["net"], host: params["host"]}
+	p := pageParams{span: "1h", disk: params["disk"], net: params["net"], container: params["container"], host: params["host"]}
 	if span, given := params["range"]; given {
 		p.span = span
 	}
@@ -620,7 +628,7 @@ func (h *handler) index(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *handler) pageView(params pageParams, data StatusData, host hosts.Status, keys []storage.SeriesKey) (pageView, error) {
-	var disks, nets []string
+	var disks, nets, containers []string
 	memory := []chartSeries{{Name: "메모리", Metric: collector.MetricMemPercent}}
 	for _, k := range keys {
 		switch k.Metric {
@@ -631,19 +639,26 @@ func (h *handler) pageView(params pageParams, data StatusData, host hosts.Status
 		case collector.MetricNetReceive:
 			nets = append(nets, k.Label)
 		}
+		if metric.IsContainer(k.Metric) {
+			containers = append(containers, k.Label)
+		}
 	}
+	slices.Sort(containers)
+	containers = slices.Compact(containers)
 	disk := pick(disks, params.disk, "/")
 	net := pick(nets, params.net, busiestInterface(host.Latest))
+	container := pick(containers, params.container, largestContainer(host.Latest))
 
 	seconds, _ := rangeSeconds(params.span)
 	page := pageView{
-		Host:     host.Name,
-		Timezone: h.Location.String(),
-		Seconds:  strconv.FormatInt(seconds, 10),
-		Range:    params.span,
-		Disks:    choices(disks, disk),
-		Networks: choices(nets, net),
-		Status:   h.statusView(data, host.Name),
+		Host:       host.Name,
+		Containers: choices(containers, container),
+		Timezone:   h.Location.String(),
+		Seconds:    strconv.FormatInt(seconds, 10),
+		Range:      params.span,
+		Disks:      choices(disks, disk),
+		Networks:   choices(nets, net),
+		Status:     h.statusView(data, host.Name),
 	}
 	if !host.Local {
 		page.HostParam = host.Name
@@ -668,14 +683,10 @@ func (h *handler) pageView(params pageParams, data StatusData, host hosts.Status
 			continue
 		}
 		page.Ranges = append(page.Ranges, rangeLink{
-			r.label, withQuery("/", "range", r.name, "disk", disk, "net", net, "host", page.HostParam), r.name == params.span,
+			r.label, withQuery("/", "range", r.name, "disk", disk, "net", net, "container", container, "host", page.HostParam), r.name == params.span,
 		})
 	}
 
-	type chart struct {
-		title, unit string
-		series      []chartSeries
-	}
 	charts := []chart{
 		{"CPU", "percent", []chartSeries{{Name: "사용률", Metric: collector.MetricCPUUsage, Peak: true}}},
 		{"메모리·스왑", "percent", memory},
@@ -689,6 +700,7 @@ func (h *handler) pageView(params pageParams, data StatusData, host hosts.Status
 			{Name: "송신", Metric: collector.MetricNetTransmit, Label: net, Dash: true},
 		}})
 	}
+	charts = append(charts, containerCharts(container, keys)...)
 	for _, c := range charts {
 		series, err := json.Marshal(c.series)
 		if err != nil {

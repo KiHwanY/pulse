@@ -22,8 +22,10 @@ import (
 	"github.com/KiHwanY/pulse/internal/alert"
 	"github.com/KiHwanY/pulse/internal/collector"
 	"github.com/KiHwanY/pulse/internal/config"
+	"github.com/KiHwanY/pulse/internal/docker"
 	"github.com/KiHwanY/pulse/internal/hosts"
 	"github.com/KiHwanY/pulse/internal/ingest"
+	"github.com/KiHwanY/pulse/internal/metric"
 	"github.com/KiHwanY/pulse/internal/notify"
 	"github.com/KiHwanY/pulse/internal/setting"
 	"github.com/KiHwanY/pulse/internal/storage"
@@ -304,6 +306,7 @@ type pipeline struct {
 	store     storage.Store
 	writer    *storage.Writer
 	collector *collector.Collector
+	docker    *docker.Poller // nil이면 컨테이너를 수집하지 않는다
 	hosts     *hosts.Registry
 	alerts    *alert.Manager
 }
@@ -320,13 +323,13 @@ func newPipeline(cfg config.Config, host string, store storage.Store, alertState
 	var err error
 	p.hosts, err = hosts.New(hosts.Options{
 		Local: host, Interval: interval, Names: cfg.Ingest.Hosts,
-		Probes: func() []collector.ProbeStatus { return p.collector.Status() }, // collector는 바로 아래에서 만든다
+		Probes: func() ([]collector.ProbeStatus, metric.Containers) { return p.docker.Join(p.collector.Status()) }, // 둘은 바로 아래에서 만든다
 		Read:   read, Queue: p.writer, Logger: logger,
 	})
 	if err != nil {
 		return nil, err
 	}
-	p.collector, err = collector.New(collector.Options{
+	collectorOptions := collector.Options{
 		Host:     host,
 		Interval: interval,
 		Source:   collector.SystemSource{},
@@ -336,13 +339,22 @@ func newPipeline(cfg config.Config, host string, store storage.Store, alertState
 			return collector.Reading{Wall: wall, Mono: mono}
 		},
 		Logger: logger,
-	})
-	if err != nil {
+	}
+	if cfg.Docker.Socket != "" {
+		p.docker, err = docker.New(docker.Options{Socket: cfg.Docker.Socket, Interval: interval, Read: collectorOptions.Read, Logger: logger})
+		if err != nil {
+			return nil, err
+		}
+		collectorOptions.Extra = p.docker.Take
+		logger.Info("docker monitoring is on")
+	}
+	if p.collector, err = collector.New(collectorOptions); err != nil {
 		return nil, err
 	}
 
 	options := alert.Options{
 		Rules:    cfg.Alerts.Rules,
+		Muted:    cfg.Alerts.MuteContainers,
 		Location: cfg.Display.Location,
 		Input:    p.alertInput,
 		Read:     read,
@@ -390,8 +402,17 @@ func (p *pipeline) start(ctx context.Context, received <-chan struct{}) (stop fu
 		defer close(alerted)
 		p.alerts.Run(ctx)
 	}()
+	polled := make(chan struct{})
 	go func() {
-		collected <- p.collector.Run(ctx)
+		defer close(polled)
+		if p.docker != nil {
+			p.docker.Run(ctx)
+		}
+	}()
+	go func() {
+		err := p.collector.Run(ctx)
+		<-polled
+		collected <- err
 		<-alerted
 		<-received
 		stopWriting()

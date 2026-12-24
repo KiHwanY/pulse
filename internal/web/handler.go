@@ -87,6 +87,7 @@ func NewHandler(d Deps) (http.Handler, error) {
 	mux.HandleFunc("GET /api/v1/query", h.limitQueries(h.apiQuery))
 	mux.HandleFunc("GET /api/v1/series", h.limitQueries(h.apiSeries))
 	mux.HandleFunc("GET /api/v1/status", h.apiStatus)
+	mux.HandleFunc("GET /api/v1/containers", h.apiContainers)
 	mux.HandleFunc("GET /api/v1/hosts", h.apiHosts)
 	mux.Handle("GET /static/", http.StripPrefix("/static/", withoutListing(http.FileServerFS(d.Static))))
 	return securityHeaders(requireLocalHost(mux)), nil

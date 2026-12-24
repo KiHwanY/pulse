@@ -23,6 +23,7 @@ type fixture struct {
 	t     *testing.T
 	start time.Time
 	rules []Rule
+	muted []string
 	saved []byte
 	logs  bytes.Buffer // 실행이 끝난 뒤에만 읽는다
 
@@ -78,7 +79,7 @@ func (f *fixture) Send(ctx context.Context, text string) error {
 func (f *fixture) run(sender Sender) (stop func()) {
 	f.t.Helper()
 	m, err := New(Options{
-		Rules: f.rules, Location: time.FixedZone("KST", 9*60*60),
+		Rules: f.rules, Muted: f.muted, Location: time.FixedZone("KST", 9*60*60),
 		Input: func() Input {
 			f.mu.Lock()
 			defer f.mu.Unlock()

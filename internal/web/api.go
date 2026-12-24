@@ -319,6 +319,10 @@ type collectorItem struct {
 	Reason      string        `json:"reason"`
 }
 
+func newCollectorItem(c collector.ProbeStatus) collectorItem {
+	return collectorItem{c.Name, c.State, optionalTime(c.LastAttempt), optionalTime(c.LastSuccess), c.ConsecutiveFailures, c.Reason}
+}
+
 type storageItem struct {
 	State       storage.State `json:"state"`
 	LastSuccess *time.Time    `json:"last_success"`
@@ -351,9 +355,7 @@ func (h *handler) apiStatus(w http.ResponseWriter, r *http.Request) {
 		},
 	}
 	for _, c := range host.Collectors {
-		out.Collectors = append(out.Collectors, collectorItem{
-			c.Name, c.State, optionalTime(c.LastAttempt), optionalTime(c.LastSuccess), c.ConsecutiveFailures, c.Reason,
-		})
+		out.Collectors = append(out.Collectors, newCollectorItem(c))
 	}
 	h.writeJSON(w, r, http.StatusOK, out)
 }

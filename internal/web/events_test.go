@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/KiHwanY/pulse/internal/alert"
+	"github.com/KiHwanY/pulse/internal/metric"
 	"github.com/KiHwanY/pulse/internal/storage"
 )
 
@@ -146,6 +147,10 @@ func TestEventsSendsChangesAndKeepsAlive(t *testing.T) {
 			"alert":             func(d *StatusData) { d.Alerts.Active = alertStatus().Active },
 			"rule has no value": func(d *StatusData) { d.Alerts.Rules = map[string]alert.RuleStatus{"web-1": {NoValue: []string{"a"}}} },
 			"delivery":          func(d *StatusData) { d.Alerts.Delivery.State = alert.DeliveryDown },
+			"container state": func(d *StatusData) {
+				d.Hosts[0].Containers.List = []metric.Container{{Name: "web", State: metric.ContainerRunning}}
+			},
+			"container count":   func(d *StatusData) { d.Hosts[0].Containers.Stopped = 7 },
 			"collector removed": func(d *StatusData) { d.Hosts[0].Collectors = d.Hosts[0].Collectors[:len(d.Hosts[0].Collectors)-1] },
 		}
 		for name, change := range changes {
@@ -162,6 +167,7 @@ func TestEventsSendsChangesAndKeepsAlive(t *testing.T) {
 			d.Hosts[0].Collectors[0].LastAttempt = time.Now()
 			d.Storage.LastSuccess = time.Now() // 다른 호스트의 새 값과 저장이다
 			d.Hosts[1].Latest.At, d.SavedAt["web-2"] = time.Now(), time.Now()
+			d.Hosts[1].Containers.Stopped = 9
 		})
 		time.Sleep(streamKeepAlive - time.Nanosecond)
 		synctest.Wait()

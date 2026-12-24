@@ -20,6 +20,7 @@ type Config struct {
 	Token     setting.Secret
 	Host      string
 	Interval  time.Duration
+	Docker    string // 소켓의 경로. 비어 있으면 컨테이너를 수집하지 않는다
 	Log       setting.Log
 }
 
@@ -30,8 +31,9 @@ func (c Config) MarshalJSON() ([]byte, error) {
 		Token     setting.Secret `json:"token"`
 		Host      string         `json:"host"`
 		Interval  string         `json:"interval"`
+		Docker    string         `json:"docker_socket"`
 		Log       setting.Log    `json:"log"`
-	}{c.ServerURL, c.Token, c.Host, c.Interval.String(), c.Log})
+	}{c.ServerURL, c.Token, c.Host, c.Interval.String(), c.Docker, c.Log})
 }
 
 // LoadConfig는 환경변수를 읽고 검증한다. 에러는 모아서 한 번에 반환하고 값은
@@ -46,11 +48,15 @@ func LoadConfig(lookup setting.LookupEnv) (Config, error) {
 	c := Config{
 		ServerURL: get(envServerURL, ""),
 		Token:     setting.NewSecret(get(setting.EnvAgentToken, "")),
+		Docker:    get(setting.EnvDockerSocket, ""),
 		Log:       setting.Log{Level: get(setting.EnvLogLevel, "info"), Format: get(setting.EnvLogFormat, "text")},
 	}
 	errs := c.Log.Validate()
 	if !validServerURL(c.ServerURL) {
 		errs = append(errs, fmt.Errorf("%s: must be https://host[:port], or http://127.0.0.1:port for a tunnel", envServerURL))
+	}
+	if err := setting.ValidateDockerSocket(c.Docker); err != nil {
+		errs = append(errs, fmt.Errorf("%s: %w", setting.EnvDockerSocket, err))
 	}
 	if err := setting.ValidateAgentToken(c.Token); err != nil {
 		errs = append(errs, fmt.Errorf("%s: %w", setting.EnvAgentToken, err))

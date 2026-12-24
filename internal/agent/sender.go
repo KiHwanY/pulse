@@ -66,7 +66,7 @@ type sender struct {
 	instance string
 	interval time.Duration
 	buffer   *buffer
-	probes   func() []collector.ProbeStatus
+	probes   func() ([]collector.ProbeStatus, metric.Containers)
 	now      func() time.Time
 	random   func() float64 // [0, 1)
 	logger   *slog.Logger
@@ -186,7 +186,8 @@ func (s *sender) encode() ([]buffered, []byte, error) {
 		for _, item := range items {
 			batches = append(batches, item.batch)
 		}
-		body, err := json.Marshal(report.New(s.instance, s.interval, s.now(), s.probes(), batches))
+		probes, containers := s.probes()
+		body, err := json.Marshal(report.New(s.instance, s.interval, s.now(), probes, containers, batches))
 		if err != nil {
 			return items, nil, fmt.Errorf("encode report: %w", err)
 		}

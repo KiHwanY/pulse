@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/KiHwanY/pulse/internal/collector"
+	"github.com/KiHwanY/pulse/internal/docker"
+	"github.com/KiHwanY/pulse/internal/metric"
 	"github.com/KiHwanY/pulse/internal/outbound"
 	"github.com/KiHwanY/pulse/internal/report"
 )
@@ -20,30 +22,45 @@ func Run(ctx context.Context, cfg Config, logger *slog.Logger) error {
 	started := time.Now()
 	mono := func() time.Duration { return time.Since(started) }
 	buf := newBuffer(mono, logger)
-	c, err := collector.New(collector.Options{
+	options := collector.Options{
 		Host:     cfg.Host,
 		Interval: cfg.Interval,
 		Source:   collector.SystemSource{},
 		Sink:     buf,
 		Read:     func() collector.Reading { return collector.Reading{Wall: time.Now().Round(0).UTC(), Mono: mono()} },
 		Logger:   logger,
-	})
+	}
+	var containers *docker.Poller // nil이면 수집하지 않는다
+	if cfg.Docker != "" {
+		var err error
+		containers, err = docker.New(docker.Options{Socket: cfg.Docker, Interval: cfg.Interval, Read: options.Read, Logger: logger})
+		if err != nil {
+			return err
+		}
+		options.Extra = containers.Take
+		logger.Info("docker monitoring is on")
+	}
+	c, err := collector.New(options)
 	if err != nil {
 		return err
 	}
-	s := newSender(cfg, buf, c.Status, logger)
+	probes := func() ([]collector.ProbeStatus, metric.Containers) { return containers.Join(c.Status()) }
+	s := newSender(cfg, buf, probes, logger)
 
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	var wg sync.WaitGroup
 	defer wg.Wait()
 	wg.Go(func() { s.run(ctx) })
+	if containers != nil {
+		wg.Go(func() { containers.Run(ctx) })
+	}
 	err = c.Run(ctx)
 	cancel() // 수집이 에러로 끝나면 전송도 멈춘다
 	return err
 }
 
-func newSender(cfg Config, buf *buffer, probes func() []collector.ProbeStatus, logger *slog.Logger) *sender {
+func newSender(cfg Config, buf *buffer, probes func() ([]collector.ProbeStatus, metric.Containers), logger *slog.Logger) *sender {
 	instance := make([]byte, 16)
 	_, _ = rand.Read(instance) // 실패를 반환하지 않는다
 	return &sender{

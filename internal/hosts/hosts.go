@@ -40,18 +40,28 @@ var (
 type Status struct {
 	Name       string
 	Local      bool
-	State      metric.State  // unknown(확인 중), up, down. 이 서버는 항상 up
-	Interval   time.Duration // 보고받은 수집 주기. 아직 모르면 이 서버의 주기
-	LastSeen   time.Time     // 마지막 보고를 받은 서버 시각. 없으면 zero
-	Skew       time.Duration // 에이전트 시계 - 서버 시계
-	Conflict   bool          // 최근에 같은 이름의 다른 에이전트를 거부했다
-	Collectors []collector.ProbeStatus
+	State      metric.State            // unknown(확인 중), up, down. 이 서버는 항상 up
+	Interval   time.Duration           // 보고받은 수집 주기. 아직 모르면 이 서버의 주기
+	LastSeen   time.Time               // 마지막 보고를 받은 서버 시각. 없으면 zero
+	Skew       time.Duration           // 에이전트 시계 - 서버 시계
+	Conflict   bool                    // 최근에 같은 이름의 다른 에이전트를 거부했다
+	Collectors []collector.ProbeStatus // 컨테이너를 수집하면 docker가 있다
+	Containers metric.Containers
 	Latest     metric.Batch  // 시각이 가장 늦은 배치. 없으면 At이 zero
 	BatchAge   time.Duration // Latest를 받은 뒤 지난 시간(단조 시계). 아직 없으면 첫 보고나 시작부터 센다
 }
 
 // Rejecting은 시계가 많이 달라 값을 버리고 있는지 알려준다.
 func (s Status) Rejecting() bool { return s.Skew.Abs() > maxSkew }
+
+// Docker는 컨테이너 수집의 상태를 찾는다. 켜지 않은 호스트면 ok가 false다.
+func (s Status) Docker() (status collector.ProbeStatus, ok bool) {
+	i := slices.IndexFunc(s.Collectors, func(p collector.ProbeStatus) bool { return p.Name == collector.ProbeDocker })
+	if i < 0 {
+		return collector.ProbeStatus{}, false
+	}
+	return s.Collectors[i], true
+}
 
 // Queue는 배치를 저장할 곳이다. storage.Writer가 구현한다.
 type Queue interface {
@@ -63,8 +73,8 @@ type Queue interface {
 type Options struct {
 	Local    string
 	Interval time.Duration
-	Names    []string                       // 허용한 다른 호스트
-	Probes   func() []collector.ProbeStatus // 이 서버의 수집 상태
+	Names    []string                                            // 허용한 다른 호스트
+	Probes   func() ([]collector.ProbeStatus, metric.Containers) // 이 서버의 수집 상태
 	Read     func() (wall time.Time, mono time.Duration)
 	Queue    Queue
 	Logger   *slog.Logger
@@ -164,7 +174,7 @@ func (r *Registry) Accept(name string, rep report.Report) (report.Result, error)
 	}
 	h.seen, h.seenAt = true, mono
 	h.status.LastSeen, h.status.Skew = wall, skew
-	h.status.Interval, h.status.Collectors = rep.Interval(), rep.Probes()
+	h.status.Interval, h.status.Collectors, h.status.Containers = rep.Interval(), rep.Probes(), rep.Containers()
 	if len(batches) > 0 {
 		newest := slices.MaxFunc(batches, func(a, b metric.Batch) int { return a.At.Compare(b.At) })
 		if h.isCurrent(newest.At, rep) {
@@ -239,7 +249,7 @@ func (h *host) conflict(mono time.Duration) bool {
 
 // Snapshot은 모든 호스트의 현재 상태를 반환한다.
 func (r *Registry) Snapshot() []Status {
-	probes := r.opts.Probes()
+	probes, containers := r.opts.Probes()
 	_, mono := r.opts.Read()
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -248,7 +258,7 @@ func (r *Registry) Snapshot() []Status {
 		s := h.status
 		s.State, s.Conflict = h.state(mono, r.started), h.conflict(mono)
 		if s.Local {
-			s.Collectors = probes
+			s.Collectors, s.Containers = probes, containers
 		}
 		if h.seen || s.Local {
 			s.BatchAge = mono - h.latestAt

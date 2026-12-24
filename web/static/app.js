@@ -37,7 +37,7 @@
       v /= 1024;
       i++;
     }
-    return v.toFixed(i === 0 ? 0 : 1) + " " + units[i] + "/s";
+    return v.toFixed(i === 0 ? 0 : 1) + " " + units[i] + (unit === "bytes" ? "/s" : ""); // size는 속도가 아니다
   }
 
   const charts = [...document.querySelectorAll("figure[data-series]")].map((figure) => ({

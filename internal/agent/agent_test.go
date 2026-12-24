@@ -51,6 +51,7 @@ func TestLoadConfig(t *testing.T) {
 		setting.EnvAgentToken:      {"", strings.Repeat("a", 31), strings.Repeat("a", 257), testToken + "\n", testToken + " x"},
 		setting.EnvHostName:        {secret + "/x"},
 		setting.EnvCollectInterval: {"7s", secret},
+		setting.EnvDockerSocket:    {secret, "unix:///" + secret, "tcp://127.0.0.1:2375", "/" + strings.Repeat("a", 103)},
 		setting.EnvLogLevel:        {secret},
 		setting.EnvLogFormat:       {secret},
 	} {
@@ -119,7 +120,9 @@ func newFixture(reply func(n int) (int, string, string)) *fixture {
 	logger := slog.New(slog.NewTextHandler(f.log, nil))
 	buf := newBuffer(func() time.Duration { return time.Since(start) }, logger)
 	f.sender = newSender(Config{ServerURL: "https://pulse.example.com", Token: setting.NewSecret(testToken), Host: "web-1", Interval: 10 * time.Second},
-		buf, func() []collector.ProbeStatus { return []collector.ProbeStatus{{Name: "cpu", State: metric.StateUp}} }, logger)
+		buf, func() ([]collector.ProbeStatus, metric.Containers) {
+			return []collector.ProbeStatus{{Name: "cpu", State: metric.StateUp}}, metric.Containers{}
+		}, logger)
 	f.client = &http.Client{Transport: f.server}
 	f.random = func() float64 { return 1 } // 대기 시간이 정확히 두 배씩 늘어난다
 	return f
@@ -324,6 +327,57 @@ func TestSenderKeepsReportsUnderTheLimit(t *testing.T) {
 	})
 }
 
+// containerBatch는 컨테이너 50개의 값을 호스트 지표 85개와 함께 담는다.
+func containerBatch(at time.Time) metric.Batch {
+	b := metric.Batch{At: at}
+	for i := range 85 {
+		b.Samples = append(b.Samples, metric.Sample{Metric: collector.MetricDiskPercent, Label: fmt.Sprintf("/mnt/volume-%02d", i), Value: 12.345678901234})
+	}
+	for i := range metric.MaxContainers {
+		name := fmt.Sprintf("project-service-name-%02d", i)
+		for _, m := range []string{
+			collector.MetricContainerCPU, collector.MetricContainerMemUsed, collector.MetricContainerMemPercent,
+			collector.MetricContainerNetReceive, collector.MetricContainerNetTransmit,
+		} {
+			b.Samples = append(b.Samples, metric.Sample{Metric: m, Label: name, Value: 12345.678901234})
+		}
+	}
+	return b
+}
+
+func TestSenderSplitsContainerBacklog(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFixture(nil)
+		var list metric.Containers
+		for i := range metric.MaxContainers {
+			list.List = append(list.List, metric.Container{Name: fmt.Sprintf("project-service-name-%02d", i), State: metric.ContainerRunning, Watched: true})
+		}
+		f.probes = func() ([]collector.ProbeStatus, metric.Containers) {
+			return []collector.ProbeStatus{{Name: "cpu", State: metric.StateUp}, {Name: collector.ProbeDocker, State: metric.StateUp}}, list
+		}
+		for i := range bufferCapacity {
+			f.buffer.Enqueue(containerBatch(time.Now().Add(-time.Duration(i) * 10 * time.Second)))
+		}
+		stop := f.start(t)
+		time.Sleep(time.Minute)
+		stop()
+		total := 0
+		for _, r := range f.server.reports {
+			body, err := json.Marshal(r)
+			if err != nil || len(body) > report.MaxBody {
+				t.Errorf("report is %d bytes, %v", len(body), err)
+			}
+			total += len(r.Batches)
+			if len(r.Containers().List) != metric.MaxContainers || len(r.Collectors) != 1 {
+				t.Errorf("report has %d containers and %d collectors", len(r.Containers().List), len(r.Collectors))
+			}
+		}
+		if total != bufferCapacity || !f.buffer.empty() {
+			t.Errorf("%d batches arrived in %d reports", total, len(f.server.reports))
+		}
+	})
+}
+
 func TestBufferLimits(t *testing.T) {
 	var now time.Duration
 	var log strings.Builder
@@ -363,14 +417,10 @@ func TestBufferMemory(t *testing.T) {
 	}
 	before := heap()
 	for range bufferCapacity {
-		samples := make([]metric.Sample, 85)
-		for i := range samples {
-			samples[i] = metric.Sample{Metric: collector.MetricDiskPercent, Label: fmt.Sprintf("/mnt/volume-%02d", i), Value: 1}
-		}
-		b.Enqueue(metric.Batch{Samples: samples})
+		b.Enqueue(containerBatch(time.Time{}))
 	}
 	used := int64(heap()) - int64(before) //nolint:gosec // 힙 크기는 int64를 넘지 않는다
-	t.Logf("full buffer with 85 series uses %d KiB", used>>10)
+	t.Logf("full buffer with 335 series uses %d KiB", used>>10)
 	if used > 10<<20 || len(b.newest(1000)) != bufferCapacity {
 		t.Errorf("full buffer uses %d bytes", used)
 	}

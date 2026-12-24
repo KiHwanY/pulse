@@ -157,6 +157,8 @@ func targetName(k key) string {
 		return "네트워크"
 	case "disk":
 		return "디스크 목록"
+	case collector.ProbeDocker:
+		return "Docker"
 	default:
 		return "디스크 " + clean(strings.TrimPrefix(k.label, diskPrefix))
 	}

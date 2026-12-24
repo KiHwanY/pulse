@@ -41,6 +41,7 @@ cmd/
   pulse-agent/         에이전트 실행 진입점
 internal/
   collector/           지표 수집
+  docker/              컨테이너 상태와 지표 수집 (GET 요청만 보낸다)
   storage/             저장소 인터페이스와 구현
   alert/               규칙 평가, 알림 상태 머신
   notify/              텔레그램 발송

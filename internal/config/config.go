@@ -17,6 +17,7 @@ import (
 
 	"github.com/KiHwanY/pulse/internal/alert"
 	"github.com/KiHwanY/pulse/internal/hosts"
+	"github.com/KiHwanY/pulse/internal/metric"
 	"github.com/KiHwanY/pulse/internal/setting"
 )
 
@@ -55,6 +56,7 @@ type Config struct {
 	Collector CollectorConfig `json:"collector"`
 	Storage   StorageConfig   `json:"storage"`
 	Ingest    IngestConfig    `json:"ingest"`
+	Docker    DockerConfig    `json:"docker"`
 	Alerts    AlertsConfig    `json:"alerts"`
 	Telegram  TelegramConfig  `json:"telegram"`
 	Agent     AgentConfig     `json:"agent"`
@@ -119,9 +121,15 @@ type IngestConfig struct {
 	TLSKey  string   `json:"tls_key"`
 }
 
+// DockerConfig는 이 서버의 컨테이너 수집 설정이다.
+type DockerConfig struct {
+	Socket string `json:"socket"` // 비어 있으면 수집하지 않는다
+}
+
 // AlertsConfig는 알림 규칙이다.
 type AlertsConfig struct {
-	Rules []alert.Rule `json:"rules"`
+	Rules          []alert.Rule `json:"rules"`
+	MuteContainers []string     `json:"mute_containers"` // 꺼져도 알리지 않는 컨테이너. 모든 호스트에 적용한다
 }
 
 // TelegramConfig는 텔레그램 설정이다. 모두 환경변수로만 받는다.
@@ -208,7 +216,9 @@ type rawConfig struct {
 	retention       string
 	rollupRetention string
 	ingest          IngestConfig
+	dockerSocket    string
 	rules           *[]fileRule // nil이면 기본 규칙
+	muted           []string
 	telegramToken   setting.Secret
 	telegramChatID  setting.Secret
 	telegramAPIURL  string
@@ -230,7 +240,8 @@ func (r *rawConfig) applyFile(f fileConfig) {
 	override(&r.ingest.TLSCert, f.Ingest.TLSCert)
 	override(&r.ingest.TLSKey, f.Ingest.TLSKey)
 	r.ingest.Hosts = f.Ingest.Hosts
-	r.rules = f.Alerts.Rules
+	override(&r.dockerSocket, f.Docker.Socket)
+	r.rules, r.muted = f.Alerts.Rules, f.Alerts.MuteContainers
 }
 
 func override(dst, src *string) {
@@ -251,6 +262,7 @@ func (r *rawConfig) applyEnv(lookup setting.LookupEnv) {
 		envStoragePath:             &r.storagePath,
 		envStorageRetention:        &r.retention,
 		envRollupRetention:         &r.rollupRetention,
+		setting.EnvDockerSocket:    &r.dockerSocket,
 		envTelegramAPIURL:          &r.telegramAPIURL,
 		envIngestListen:            &r.ingest.Listen,
 		envIngestTLSCert:           &r.ingest.TLSCert,
@@ -320,6 +332,10 @@ func (r *rawConfig) validate() (Config, error) {
 		errs = append(errs, fmt.Errorf("storage.rollup_retention (%s): must be whole hours between storage.retention and 8784h", envRollupRetention))
 	}
 
+	if err := setting.ValidateDockerSocket(r.dockerSocket); err != nil {
+		errs = append(errs, fmt.Errorf("docker.socket (%s): %w", setting.EnvDockerSocket, err))
+	}
+	errs = append(errs, validateMuted(r.muted)...)
 	rules, ruleErrs := parseRules(r.rules, interval)
 	errs = append(errs, ruleErrs...)
 	errs = append(errs, r.validateTelegram()...)
@@ -338,10 +354,29 @@ func (r *rawConfig) validate() (Config, error) {
 			Listen: r.ingest.Listen, Hosts: append([]string{}, r.ingest.Hosts...),
 			TLSCert: r.ingest.TLSCert, TLSKey: r.ingest.TLSKey,
 		},
-		Alerts:   AlertsConfig{Rules: rules},
+		Docker:   DockerConfig{Socket: r.dockerSocket},
+		Alerts:   AlertsConfig{Rules: rules, MuteContainers: append([]string{}, r.muted...)},
 		Telegram: TelegramConfig{BotToken: r.telegramToken, ChatID: r.telegramChatID, APIURL: r.telegramAPIURL},
 		Agent:    AgentConfig{Token: r.agentToken},
 	}, nil
+}
+
+func validateMuted(names []string) []error {
+	const limit = 100
+	if len(names) > limit {
+		return []error{fmt.Errorf("alerts.mute_containers: must have at most %d names", limit)}
+	}
+	var errs []error
+	seen := map[string]bool{}
+	for i, name := range names {
+		if !metric.ValidContainerName(name) {
+			errs = append(errs, fmt.Errorf("alerts.mute_containers[%d]: must be a container name", i))
+		} else if seen[name] {
+			errs = append(errs, fmt.Errorf("alerts.mute_containers[%d]: is already in the list", i))
+		}
+		seen[name] = true
+	}
+	return errs
 }
 
 // parseRules는 규칙을 읽고 검사한다. interval이 잘못됐으면

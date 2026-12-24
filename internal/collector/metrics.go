@@ -1,6 +1,13 @@
 package collector
 
-import "strconv"
+import (
+	"strconv"
+
+	"github.com/KiHwanY/pulse/internal/metric"
+)
+
+// ProbeDocker는 컨테이너 수집의 상태 이름이다. 켰을 때만 상태 목록에 있다.
+const ProbeDocker = "docker"
 
 // 수집하는 지표 이름이다.
 const (
@@ -14,35 +21,42 @@ const (
 	MetricDiskPercent = "disk.used_percent"
 	MetricNetReceive  = "net.rx_bytes_per_second"
 	MetricNetTransmit = "net.tx_bytes_per_second"
+
+	// 컨테이너 지표다. 라벨은 컨테이너 이름이고, CPU는 호스트 전체가 100 %다.
+	MetricContainerCPU         = "container.cpu_percent"
+	MetricContainerMemUsed     = "container.mem_used_bytes"
+	MetricContainerMemPercent  = "container.mem_percent"
+	MetricContainerNetReceive  = "container.net_rx_bytes_per_second"
+	MetricContainerNetTransmit = "container.net_tx_bytes_per_second"
 )
 
 // Unit은 지표의 단위를 반환한다. 모르는 지표면 false다.
-func Unit(metric string) (string, bool) {
-	switch metric {
-	case MetricCPUUsage, MetricMemPercent, MetricSwapPercent, MetricDiskPercent:
+func Unit(name string) (string, bool) {
+	switch name {
+	case MetricCPUUsage, MetricMemPercent, MetricSwapPercent, MetricDiskPercent, MetricContainerCPU, MetricContainerMemPercent:
 		return "percent", true
-	case MetricMemUsed, MetricMemTotal, MetricDiskUsed, MetricDiskTotal:
+	case MetricMemUsed, MetricMemTotal, MetricDiskUsed, MetricDiskTotal, MetricContainerMemUsed:
 		return "bytes", true
-	case MetricNetReceive, MetricNetTransmit:
+	case MetricNetReceive, MetricNetTransmit, MetricContainerNetReceive, MetricContainerNetTransmit:
 		return "bytes_per_second", true
 	default:
 		return "", false
 	}
 }
 
-// HasLabel은 마운트나 인터페이스처럼 라벨로 나뉘는 지표인지 알려준다.
-func HasLabel(metric string) bool {
-	switch metric {
+// HasLabel은 마운트, 인터페이스, 컨테이너처럼 라벨로 나뉘는 지표인지 알려준다.
+func HasLabel(name string) bool {
+	switch name {
 	case MetricDiskUsed, MetricDiskTotal, MetricDiskPercent, MetricNetReceive, MetricNetTransmit:
 		return true
 	default:
-		return false
+		return metric.IsContainer(name)
 	}
 }
 
 // FormatValue는 값을 지표의 단위로 표시한다.
-func FormatValue(metric string, v float64) string {
-	switch unit, _ := Unit(metric); unit {
+func FormatValue(name string, v float64) string {
+	switch unit, _ := Unit(name); unit {
 	case "percent":
 		return FormatPercent(v)
 	case "bytes_per_second":

@@ -55,7 +55,7 @@ type Options struct {
 }
 
 func New(o Options) (*Poller, error)             // 연결하지 않는다
-func (p *Poller) Run(ctx context.Context) error  // ctx가 취소되면 진행 중인 요청도 끊고 끝난다
+func (p *Poller) Run(ctx context.Context)  // ctx가 취소되면 진행 중인 요청도 끊고 끝난다
 func (p *Poller) Take() []metric.Sample          // 아직 꺼내지 않은 값. 없으면 nil. 막히지 않는다
 func (p *Poller) Status() (collector.ProbeStatus, metric.Containers)
 
@@ -213,7 +213,7 @@ type MaintainRequest struct {
 - 여러 주기 연속으로 시간이 모자라도 같은 컨테이너만 빠지지 않게 시작 위치를 돌린다.
 - 요청은 모두 `ctx` 로 끊긴다. **`CLAUDE.md` 의 고루틴 예외(21개)는 늘리지 않는다.** `probe.go` 의 항목으로 넣으면 22개가 되고, Docker가 멈출 때마다 호스트 배치도 제한 시간까지 늦어진다.
 
-**상태**: 수집 항목 `docker` 하나로 다룬다. 목록을 읽었고 stats가 하나라도 성공했거나 읽을 것이 없으면 `up` 이다. 실패하면 기존과 같은 백오프(최대 5분)로 다시 시도한다. **소켓이 없어도 설정 에러로 끝내지 않는다.** Docker보다 Pulse가 먼저 뜰 수 있다.
+**상태**: 수집 항목 `docker` 하나로 다룬다. 목록을 읽었고 stats가 하나라도 성공했거나 읽을 것이 없으면 `up` 이다. 실패하면 첫 1분은 매 주기 다시 시도하고, 그 뒤에는 기존과 같은 백오프(최대 5분)를 쓴다. 처음부터 간격을 늘리면 40초 멈춤 뒤의 복구가 36초 걸려 AC13을 지키지 못했다. **소켓이 없어도 설정 에러로 끝내지 않는다.** Docker보다 Pulse가 먼저 뜰 수 있다.
 
 | 원인 | 화면 |
 | --- | --- |

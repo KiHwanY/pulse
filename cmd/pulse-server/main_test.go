@@ -376,7 +376,7 @@ func TestReceivesFromAgent(t *testing.T) {
 
 	// 200으로 답한 보고는 바로 종료해도 저장되어야 한다.
 	now := time.Now().UTC()
-	body, err := json.Marshal(report.New(strings.Repeat("0a", 16), 5*time.Second, now, nil, []metric.Batch{
+	body, err := json.Marshal(report.New(strings.Repeat("0a", 16), 5*time.Second, now, nil, metric.Containers{}, []metric.Batch{
 		{At: now.Truncate(time.Second), Samples: []metric.Sample{{Metric: "mem.used_percent", Value: 50}}},
 	}))
 	if err != nil {

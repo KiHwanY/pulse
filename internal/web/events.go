@@ -98,6 +98,8 @@ func statusChanged(a, b StatusData, name string) bool {
 		!slices.EqualFunc(x.Collectors, y.Collectors, func(x, y collector.ProbeStatus) bool {
 			return x.Name == y.Name && x.State == y.State && x.Reason == y.Reason
 		}) ||
+		!slices.Equal(x.Containers.List, y.Containers.List) ||
+		x.Containers.Stopped != y.Containers.Stopped || x.Containers.Omitted != y.Containers.Omitted ||
 		!slices.EqualFunc(a.Hosts, b.Hosts, func(x, y hosts.Status) bool {
 			return x.State == y.State && x.Conflict == y.Conflict && x.Rejecting() == y.Rejecting()
 		}) ||

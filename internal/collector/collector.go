@@ -24,7 +24,7 @@ const (
 // Sink는 수집한 배치를 받는다. Enqueue는 막히지 않아야 한다.
 type Sink interface{ Enqueue(b metric.Batch) }
 
-// Options는 Collector의 설정이다. 모든 항목이 필수다.
+// Options는 Collector의 설정이다. Extra를 빼고 모두 필수다.
 type Options struct {
 	Host     string
 	Interval time.Duration
@@ -32,6 +32,9 @@ type Options struct {
 	Sink     Sink
 	Read     func() Reading
 	Logger   *slog.Logger
+	// Extra는 다른 곳에서 모은 값을 같은 배치에 더한다. 배치를 넘기기 직전에
+	// 부르며 막히지 않아야 한다.
+	Extra func() []metric.Sample
 }
 
 // Collector는 주기마다 모든 항목을 읽어 배치 하나로 넘긴다.
@@ -180,6 +183,9 @@ func (c *Collector) collect(ctx context.Context, now Reading, at time.Time) {
 	}
 	c.markTimeouts(now)
 
+	if c.Extra != nil {
+		c.samples = append(c.samples, c.Extra()...)
+	}
 	if !metric.ValidTime(at) {
 		c.warnOnce("clock", "clock is not set, samples are not saved")
 		return
@@ -188,6 +194,9 @@ func (c *Collector) collect(ctx context.Context, now Reading, at time.Time) {
 		c.Sink.Enqueue(metric.Batch{Host: c.Host, At: at.UTC(), Samples: c.samples})
 	}
 }
+
+// Backoff는 연속 실패 n회 뒤의 대기 시간이다. Docker 수집도 같은 간격을 쓴다.
+func Backoff(interval time.Duration, failures int) time.Duration { return backoff(interval, failures) }
 
 // begin은 시도할 때가 된 항목을 시작하고, 시작한 개수를 반환한다.
 func (c *Collector) begin(ctx context.Context, p *probe, now Reading) int {

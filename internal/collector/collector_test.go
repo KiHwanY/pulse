@@ -115,6 +115,7 @@ type fixture struct {
 	source *fakeSource
 	sink   *fakeSink
 	c      *Collector
+	extra  func() []metric.Sample
 	jump   atomic.Int64 // 벽시계에 더할 나노초
 }
 
@@ -126,7 +127,7 @@ func runCollector(t *testing.T, setup func(*fixture), test func(*testing.T, *fix
 		setup(f)
 		start := time.Now()
 		c, err := New(Options{
-			Host: "h", Interval: interval, Source: f.source, Sink: f.sink, Logger: slog.New(slog.DiscardHandler),
+			Host: "h", Interval: interval, Source: f.source, Sink: f.sink, Logger: slog.New(slog.DiscardHandler), Extra: f.extra,
 			Read: func() Reading {
 				elapsed := time.Since(start)
 				return reading(elapsed+time.Duration(f.jump.Load()), elapsed)
@@ -212,6 +213,21 @@ func TestCollectorSavesAllMetrics(t *testing.T) {
 		}
 		if want := []string{"cpu", "memory", "swap", "network", "disk", "disk:/", "disk:/Volumes/b"}; !slices.Equal(names, want) {
 			t.Errorf("names = %v", names)
+		}
+	})
+}
+
+// 컨테이너 값은 호스트 값과 같은 배치에 들어가야 한다. 따로 저장하면 한쪽이
+// 덮어써진다.
+func TestCollectorAddsExtraSamples(t *testing.T) {
+	runCollector(t, func(f *fixture) {
+		f.extra = func() []metric.Sample {
+			return []metric.Sample{{Metric: MetricContainerCPU, Label: "web", Value: 7}}
+		}
+	}, func(t *testing.T, f *fixture) {
+		cycles(3)
+		if len(f.sink.batches) != 3 || f.sink.count(MetricContainerCPU, "web") != 3 || f.sink.count(MetricMemUsed, "") != 3 {
+			t.Errorf("%d batches, %d container values", len(f.sink.batches), f.sink.count(MetricContainerCPU, "web"))
 		}
 	})
 }
