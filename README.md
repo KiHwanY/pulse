@@ -2,7 +2,7 @@
 
 Go 바이너리 하나로 실행하는 경량 셀프호스팅 서버·Docker 모니터링 도구입니다. 실시간 대시보드와 텔레그램 알림을 제공합니다.
 
-> 첫 버전은 **v0.6.0** 입니다. 계획한 0~6단계를 모두 마쳤습니다. 미리 빌드한 파일은 제공하지 않으므로 소스에서 [직접 만들어 설치](#linux-서버에-설치하기)합니다.
+> 첫 버전은 **v0.6.0** 입니다. 계획한 0~6단계를 모두 마쳤습니다. Linux용 바이너리는 [릴리스](https://github.com/KiHwanY/pulse/releases)에서 내려받아 [설치](#linux-서버에-설치하기)합니다.
 
 ## 진행 상황
 
@@ -234,7 +234,15 @@ curl 'http://localhost:8080/api/v1/query?metric=cpu.usage_percent'
 
 systemd가 있는 Linux(amd64, arm64)에 바이너리와 유닛을 설치합니다. 컨테이너로 실행하려면 [컨테이너로 실행하기](#컨테이너로-실행하기)를 봅니다.
 
-1. 개발 컴퓨터에서 배포용 파일을 만들어 서버로 복사합니다. 정해진 버전을 설치하려면 먼저 `git checkout v0.6.0` 을 실행합니다. `dist/` 에 두 프로그램의 Linux용 바이너리와 `SHA256SUMS` 가 생깁니다.
+1. 서버에서 [릴리스](https://github.com/KiHwanY/pulse/releases)의 파일을 내려받습니다. arm64 서버에서는 아래의 `amd64` 를 모두 `arm64` 로 바꿉니다.
+
+   ```bash
+   for f in pulse-server-linux-amd64 SHA256SUMS pulse-server.service pulse.example.yaml; do
+     curl -fLO "https://github.com/KiHwanY/pulse/releases/download/v0.6.0/$f"
+   done
+   ```
+
+   소스에서 직접 만들려면 개발 컴퓨터에서 아래처럼 만들어 복사합니다. `dist/` 에 두 프로그램의 Linux용 바이너리와 `SHA256SUMS` 가 생깁니다.
 
    ```bash
    make dist
@@ -272,7 +280,7 @@ systemd가 있는 Linux(amd64, arm64)에 바이너리와 유닛을 설치합니�
 
 화면은 [SSH 터널이나 도메인](#외부에서-접속하기)으로 봅니다. 로그는 `journalctl -u pulse-server` 입니다.
 
-**에이전트**는 지켜볼 서버에 같은 방법으로 설치합니다. `pulse-agent-linux-amd64` 와 `deploy/pulse-agent.service` 를 쓰고, `pulse` 사용자를 만든 뒤 설정을 모두 `/etc/pulse/agent.env`(root, 0600)에 적습니다. 항목은 [다른 서버 추가하기](#다른-서버-추가하기)에 있습니다.
+**에이전트**는 지켜볼 서버에 같은 방법으로 설치합니다. `pulse-agent-linux-amd64` 와 `pulse-agent.service` 를 쓰고, `pulse` 사용자를 만든 뒤 설정을 모두 `/etc/pulse/agent.env`(root, 0600)에 적습니다. 항목은 [다른 서버 추가하기](#다른-서버-추가하기)에 있습니다.
 
 - 데이터는 `/var/lib/pulse/pulse.db` 에 저장됩니다. 유닛이 `storage.path` 보다 먼저 적용되므로 `pulse.yaml` 에서 바꿔도 듣지 않습니다.
 - 메모리는 서버 512 MB, 에이전트 96 MB까지입니다. 바꾸려면 `sudo systemctl edit pulse-server` 에서 `MemoryMax` 와 `Environment=GOMEMLIMIT=` 을 함께 고치고 `sudo systemctl restart pulse-server` 를 실행합니다.
