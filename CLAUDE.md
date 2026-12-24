@@ -57,7 +57,7 @@ internal/
   outbound/            밖으로 나가는 HTTP 클라이언트와 오류 분류
 web/static/            uPlot, CSS (embed 대상)
 docs/                  architecture.md, stages/, decisions/, qa/
-deploy/                systemd 유닛, Dockerfile
+deploy/                systemd 유닛, Dockerfile, Linux 검사(smoke.sh)
 ```
 
 ## 작업 방식 (멀티 에이전트)
@@ -102,6 +102,9 @@ make dev                      # .env를 불러와 개발 실행
 make test                     # 테스트
 make lint                     # golangci-lint + go vet
 make build                    # 서버와 에이전트 바이너리 빌드
+make dist                     # Linux 배포용 바이너리와 체크섬 (dist/)
+make image                    # 서버 컨테이너 이미지 (Docker 필요)
+sudo deploy/smoke.sh          # 버려도 되는 Linux에서 유닛과 이미지 검사
 make generate                 # templ → Go 코드 생성 (templ 버전은 go.mod로 고정)
 make generate-check           # 생성 코드가 최신인지 확인
 go run ./cmd/pulse-server     # 서버 직접 실행

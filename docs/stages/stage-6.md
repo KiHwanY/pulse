@@ -345,8 +345,8 @@ sudo systemctl start pulse-server
 
 지금까지 모든 단계가 Linux에서 미검증이다. 배포 단계에서 이것을 남기면 안 된다.
 
-- **`deploy/smoke.sh`**: 버려도 되는 systemd Linux에서 root로 실행하는 검사다. 유닛을 설치하고 서버와 에이전트를 실행해 AC16~AC19를 확인한다. 사용자, `/etc/pulse`, 서비스를 만들고 끝나면 지운다. `/etc/pulse` 나 `/var/lib/pulse` 가 이미 있으면 아무것도 하지 않고 끝낸다. 실제 서버를 망가뜨리지 않기 위해서다.
-- **GitHub Actions**(질문 4): push할 때 `ubuntu-24.04`, `ubuntu-24.04-arm` 에서 `make generate-check`, `lint`, `test`, `dist` 와 `smoke.sh` 를 실행한다. 공개 저장소에서는 무료다. `permissions: contents: read`, 비밀값 없음, 액션은 커밋 해시로 고정, 작업마다 15분 제한이다. 배포와 업로드는 하지 않는다.
+- **`deploy/smoke.sh`**: 버려도 되는 systemd Linux에서 root로 실행하는 검사다. 유닛을 설치하고 서버와 에이전트를 실행해 AC17~AC19를 확인한다. 바이너리와 이미지는 미리 `make image` 로 만들어 둔다. root로 빌드하면 Go의 경로와 git의 소유자 확인에 걸리기 때문이다. 사용자, `/etc/pulse`, 서비스를 만들고 끝나면 지운다. `/etc/pulse` 나 `/var/lib/pulse` 가 이미 있으면 아무것도 하지 않고 끝낸다. 실제 서버를 망가뜨리지 않기 위해서다.
+- **GitHub Actions**(질문 4): push할 때 `ubuntu-24.04`, `ubuntu-24.04-arm` 에서 `make generate-check`, `lint`, `test`, `image`(`dist` 포함)와 `smoke.sh` 를 실행한다. 공개 저장소에서는 무료다. `permissions: contents: read`, 비밀값 없음, 액션은 커밋 해시로 고정, 작업마다 15분 제한이다. 배포와 업로드는 하지 않는다.
 
 ### 3.11 격리
 
@@ -436,7 +436,7 @@ macOS QA는 "미검증" 으로 적는다. 질문 4를 추천안으로 정하면 
 | AC16 기본 | `make generate-check`, `make lint`, `make test`, `make dist` | 모두 코드 0 |
 | AC17 유닛 | `smoke.sh`: `systemd-analyze verify`, 서버와 에이전트를 시작하고 40초. `/api/v1/hosts`, 두 호스트의 `/api/v1/status`, `df`, `systemctl show -p MemoryMax` | 경고 0건. 두 호스트 `up`, 모든 수집 항목 `up`. `/` 의 사용률이 `df` 와 2 %p 이내. 네트워크 지표가 있음. DB 0600, 폴더 0700, 프로세스 사용자 `pulse`. 메모리 상한 512M, 96M |
 | AC18 재시작 | `smoke.sh`: 서버를 `kill -9` 하고 30초. 잘못된 설정으로 25초 뒤 바로잡고 20초. `systemctl stop` | 다시 `active` 이고 이전 점이 조회됨. 고친 뒤 스스로 `active`. 멈춤은 코드 0, 5초 안 |
-| AC19 이미지·Docker | `smoke.sh`: `make image`, 3.8의 명령으로 실행하고 40초. 유닛의 서버에 `SupplementaryGroups=docker` 와 소켓을 넣고 90초 | 이미지의 서버에서 모든 수집 항목 `up`, 디스크 `/host` 가 있음, 볼륨에 쓸 수 있음, 사용자 65532, `docker stop` 뒤 코드 0. 유닛의 서버에서 `docker` 가 `up` 이고 실행 중인 컨테이너의 메모리 값이 있음 |
+| AC19 이미지·Docker | `make image` 뒤 `smoke.sh`: 3.8의 명령으로 실행하고 40초. 유닛의 서버에 `SupplementaryGroups=docker` 와 소켓을 넣고 90초 | 이미지의 서버에서 모든 수집 항목 `up`, 디스크 `/host` 가 있음, 볼륨에 쓸 수 있음, 사용자 65532, `docker stop` 뒤 코드 0. 유닛의 서버에서 `docker` 가 `up` 이고 실행 중인 컨테이너의 메모리 값이 있음 |
 
 ### 5.3 사용자 직접 확인
 

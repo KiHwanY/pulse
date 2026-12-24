@@ -1,0 +1,28 @@
+# Linux에서의 검증만 한다. 배포와 업로드는 하지 않는다.
+name: check
+on: push
+permissions:
+  contents: read
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # 버전을 태그에서 읽는다
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - run: make tools
+      - run: make generate-check
+      - run: make lint
+      - run: shellcheck deploy/smoke.sh
+      - run: make test
+      - run: make image # make dist를 함께 실행한다
+      - run: sudo deploy/smoke.sh

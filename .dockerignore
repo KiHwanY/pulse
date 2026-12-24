@@ -1,0 +1,3 @@
+*
+!dist/pulse-server-linux-*
+!deploy/state

@@ -11,7 +11,6 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
-	"runtime/debug"
 	"syscall"
 
 	"github.com/KiHwanY/pulse/internal/agent"
@@ -45,6 +44,7 @@ func run(ctx context.Context, args []string, lookup setting.LookupEnv, stdout, s
 	flags := flag.NewFlagSet("pulse-agent", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	printConfig := flags.Bool("print-config", false, "토큰을 가린 최종 설정을 JSON으로 출력하고 종료")
+	showVersion := flags.Bool("version", false, "버전을 출력하고 종료")
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			flags.SetOutput(stdout)
@@ -55,6 +55,12 @@ func run(ctx context.Context, args []string, lookup setting.LookupEnv, stdout, s
 	}
 	if flags.NArg() > 0 {
 		return exitConfig, errors.New("unexpected positional arguments")
+	}
+	if *showVersion { // 설정이 잘못돼 있어도 확인할 수 있게 먼저 처리한다
+		if _, err := fmt.Fprintln(stdout, setting.VersionLine("pulse-agent")); err != nil {
+			return exitError, fmt.Errorf("print version: %w", err)
+		}
+		return exitOK, nil
 	}
 	cfg, err := agent.LoadConfig(lookup)
 	if err != nil {
@@ -71,18 +77,10 @@ func run(ctx context.Context, args []string, lookup setting.LookupEnv, stdout, s
 
 	logger := cfg.Log.NewLogger(stderr)
 	logger.Debug("configuration loaded", slog.Any("config", cfg))
-	logger.Info("agent started", slog.String("version", version()), slog.String("host", cfg.Host), slog.Duration("interval", cfg.Interval))
+	logger.Info("agent started", slog.String("version", setting.Version()), slog.String("host", cfg.Host), slog.Duration("interval", cfg.Interval))
 	if err := agent.Run(ctx, cfg, logger); err != nil {
 		return exitError, err
 	}
 	logger.Info("agent stopped")
 	return exitOK, nil
-}
-
-func version() string {
-	info, ok := debug.ReadBuildInfo()
-	if !ok {
-		return "unknown"
-	}
-	return info.Main.Version
 }

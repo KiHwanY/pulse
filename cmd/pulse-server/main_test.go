@@ -67,6 +67,7 @@ func TestRunExitCodes(t *testing.T) {
 	tests := []testCase{
 		{"help", []string{"-h"}, nil, exitOK, "-print-config"},
 		{"print config", []string{"-print-config"}, nil, exitOK, "127.0.0.1:8080"},
+		{"version despite bad settings", []string{"-version"}, map[string]string{"PULSE_LISTEN": "bad"}, exitOK, "pulse-server "},
 		{"unknown flag", []string{"-nope"}, nil, exitConfig, "nope"},
 		{"positional argument", []string{"serve"}, nil, exitConfig, "positional"},
 		{"missing config file", []string{"-config", "missing.yaml"}, nil, exitConfig, "missing.yaml"},

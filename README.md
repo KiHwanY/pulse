@@ -14,7 +14,7 @@ Go 바이너리 하나로 실행하는 경량 셀프호스팅 서버·Docker 모
 | 3. 알림 | 임계값 규칙, 텔레그램 알림·복구 알림 | 완료 |
 | 4. 다중 호스트 | 에이전트 분리, 토큰 인증, 호스트 상태 | 완료 |
 | 5. 컨테이너·보존 | 1시간 요약과 90일 보존, Docker 지표 | 완료 |
-| 6. 배포·운영 | systemd, Dockerfile, 대시보드 인증 | 진행 중 (비밀번호와 외부 접속 완료) |
+| 6. 배포·운영 | systemd, Dockerfile, 대시보드 인증 | 진행 중 (Linux 검증 남음) |
 
 ## 지금 동작하는 것
 
@@ -85,7 +85,7 @@ make build
 - 1시간 요약이나 컨테이너 기능이 없던 버전으로 되돌리려면 `storage.rollup_retention`, `docker`, `alerts.mute_containers`, `container.` 으로 시작하는 지표의 규칙을 `pulse.yaml` 에서 지우고 이전 프로그램을 실행합니다. 남아 있으면 시작하지 않습니다. 데이터 파일은 그대로 쓸 수 있습니다. 되돌린 직후 에이전트가 늦게 보낸 값은 앞선 약 3시간의 요약에 반영되지 않을 수 있습니다. 컨테이너가 많던 호스트에서는 새 디스크처럼 처음 보는 항목이 저장되지 않을 수 있습니다.
 - `collector.host` 를 바꾸면 새 이름으로 저장됩니다. 이전 데이터는 이전 이름으로 조회합니다.
 - 다른 위치의 설정 파일은 `-config <경로>` 또는 `PULSE_CONFIG` 로 지정합니다.
-- `./bin/pulse-server -print-config` 는 토큰과 비밀번호를 가린 최종 설정을 출력합니다.
+- `./bin/pulse-server -print-config` 는 토큰과 비밀번호를 가린 최종 설정을, `-version` 은 버전을 출력합니다.
 - 서버는 `.env` 를 직접 읽지 않습니다. `make dev` 로 실행할 때만 환경변수로 불러옵니다.
 
 ## 다른 서버 추가하기
@@ -108,7 +108,7 @@ make build
      tls_key: /etc/pulse/key.pem
    ```
 
-3. 지켜볼 서버에 `bin/pulse-agent` 를 복사하고 환경변수를 넣어 실행합니다. Linux용은 `CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o pulse-agent ./cmd/pulse-agent` 로 만듭니다.
+3. 지켜볼 서버에 `bin/pulse-agent` 를 복사하고 환경변수를 넣어 실행합니다. Linux용은 `make dist` 로 만들고, systemd 유닛은 [Linux 서버에 설치하기](#linux-서버에-설치하기)를 봅니다.
 
 | 환경변수 | 기본값 | 내용 |
 | --- | --- | --- |
@@ -229,6 +229,122 @@ PULSE_DOCKER_SOCKET=/var/run/docker.sock ./bin/pulse-agent
 curl 'http://localhost:8080/api/v1/query?metric=cpu.usage_percent'
 ```
 
+## Linux 서버에 설치하기
+
+systemd가 있는 Linux(amd64, arm64)에 바이너리와 유닛을 설치합니다. 컨테이너로 실행하려면 [컨테이너로 실행하기](#컨테이너로-실행하기)를 봅니다.
+
+1. 개발 컴퓨터에서 배포용 파일을 만들어 서버로 복사합니다. `dist/` 에 두 프로그램의 Linux용 바이너리와 `SHA256SUMS` 가 생깁니다.
+
+   ```bash
+   make dist
+   ```
+
+   ```bash
+   scp dist/pulse-server-linux-amd64 dist/SHA256SUMS deploy/pulse-server.service pulse.example.yaml user@server:
+   ```
+
+2. 서버에서 체크섬을 확인하고 설치합니다.
+
+   ```bash
+   sha256sum -c --ignore-missing SHA256SUMS
+   sudo useradd --system --no-create-home --shell /usr/sbin/nologin pulse
+   sudo install -m 755 pulse-server-linux-amd64 /usr/local/bin/pulse-server
+   sudo install -d -m 755 /etc/pulse
+   sudo install -m 644 pulse.example.yaml /etc/pulse/pulse.yaml
+   sudo install -m 600 /dev/null /etc/pulse/server.env
+   sudo install -m 644 pulse-server.service /etc/systemd/system/
+   ```
+
+3. 토큰과 비밀번호는 `/etc/pulse/server.env` 에 `이름=값` 으로 적습니다. 쓰는 것만 적고 따옴표는 쓰지 않습니다. 항목은 `.env.example` 과 같습니다.
+
+   ```bash
+   sudoedit /etc/pulse/server.env
+   ```
+
+4. 시작합니다. 재부팅해도 다시 뜹니다.
+
+   ```bash
+   sudo systemctl daemon-reload
+   sudo systemctl enable --now pulse-server
+   curl --retry 10 --retry-delay 1 --retry-connrefused http://127.0.0.1:8080/healthz
+   ```
+
+화면은 [SSH 터널이나 도메인](#외부에서-접속하기)으로 봅니다. 로그는 `journalctl -u pulse-server` 입니다.
+
+**에이전트**는 지켜볼 서버에 같은 방법으로 설치합니다. `pulse-agent-linux-amd64` 와 `deploy/pulse-agent.service` 를 쓰고, `pulse` 사용자를 만든 뒤 설정을 모두 `/etc/pulse/agent.env`(root, 0600)에 적습니다. 항목은 [다른 서버 추가하기](#다른-서버-추가하기)에 있습니다.
+
+- 데이터는 `/var/lib/pulse/pulse.db` 에 저장됩니다. 유닛이 `storage.path` 보다 먼저 적용되므로 `pulse.yaml` 에서 바꿔도 듣지 않습니다.
+- 메모리는 서버 512 MB, 에이전트 96 MB까지입니다. 바꾸려면 `sudo systemctl edit pulse-server` 에서 `MemoryMax` 와 `Environment=GOMEMLIMIT=` 을 함께 고치고 `sudo systemctl restart pulse-server` 를 실행합니다.
+- 설정이 틀리면 10초마다 다시 시작하며 같은 오류를 로그에 남깁니다. 고치면 스스로 살아납니다.
+- 직접 TLS를 쓰면 `pulse` 사용자가 키를 읽을 수 있어야 합니다. 키의 소유자는 `pulse`, 권한은 `0400` 으로 둡니다.
+- Docker 컨테이너를 보려면 `sudo systemctl edit pulse-server` 에 아래를 적고, 환경변수 파일에 `PULSE_DOCKER_SOCKET=/var/run/docker.sock` 을 더한 뒤 `sudo systemctl restart pulse-server` 를 실행합니다. 이때부터 Pulse는 사실상 root 권한을 가지며 유닛의 보호 옵션은 큰 의미가 없습니다.
+
+  ```ini
+  [Service]
+  SupplementaryGroups=docker
+  ```
+
+### 컨테이너로 실행하기
+
+Linux의 서버만 지원합니다. 에이전트는 위의 유닛으로 설치하세요. 이미지는 공개 저장소에 올리지 않으므로 실행할 서버에서 직접 만듭니다.
+
+```bash
+make image
+```
+
+`이미지태그` 는 만들어진 이미지의 버전(`docker image ls pulse-server`)으로 바꿉니다. 설정 파일은 위의 2~3번처럼 `/etc/pulse` 에 둡니다.
+
+```bash
+sudo docker run -d --name pulse --network host --restart unless-stopped --stop-timeout 90 \
+  --read-only --cap-drop ALL --security-opt no-new-privileges --memory 512m \
+  --log-opt max-size=10m --log-opt max-file=3 \
+  -v pulse-data:/var/lib/pulse -v /:/host:ro,rslave \
+  -v /etc/pulse/pulse.yaml:/etc/pulse/pulse.yaml:ro -e PULSE_CONFIG=/etc/pulse/pulse.yaml \
+  --env-file /etc/pulse/server.env -e PULSE_HOST_NAME=main pulse-server:이미지태그
+```
+
+- `PULSE_HOST_NAME` 을 반드시 적습니다. 바뀌면 새 호스트로 저장됩니다.
+- `--network host` 가 있어야 서버의 네트워크 값이 나오고 `127.0.0.1` 로 접속할 수 있습니다. `-p` 로 여는 방법은 직접 TLS를 쓸 때만 됩니다. 이때는 인증서도 연결하고, 65532 사용자가 키를 읽을 수 있어야 합니다.
+- `-v /:/host:ro,rslave` 는 디스크 사용률을 읽기 위한 것입니다. 디스크 이름이 `/host` 로 나옵니다. 서버의 파일을 Pulse에 읽기 전용으로 보여주므로 디스크 값이 필요 없으면 뺍니다.
+- 이름 있는 볼륨 대신 서버의 폴더를 연결하면 소유자를 `65532:65532`, 권한을 `700` 으로 바꿔야 합니다.
+
+## 백업과 업그레이드
+
+**백업**은 서버를 멈추고 파일을 복사합니다. 실행 중에 복사한 파일은 깨져 있을 수 있습니다. 에이전트는 그동안의 값을 모아 두었다가 보내므로, 이 서버의 몇 초만 빕니다.
+
+```bash
+sudo systemctl stop pulse-server
+sudo install -d -m 700 /var/backups/pulse
+sudo install -m 600 /var/lib/pulse/pulse.db "/var/backups/pulse/pulse-$(date +%F).db"
+sudo systemctl start pulse-server
+```
+
+`/etc/pulse` 도 함께 백업합니다. `*.env` 에는 비밀값이 있습니다. 컨테이너로 실행하면 `sudo docker stop pulse` 로 멈춘 뒤 `sudo docker cp pulse:/var/lib/pulse/pulse.db .` 로 복사하고 `sudo docker start pulse` 로 다시 켭니다. 복구할 때는 볼륨에 놓은 파일의 소유자가 65532여야 합니다.
+
+**복구**는 멈춘 뒤 지금 파일을 옮겨 두고 백업을 놓습니다. 경고 상태도 백업한 때로 돌아가므로 지난 경고의 알림이 다시 올 수 있습니다.
+
+```bash
+sudo systemctl stop pulse-server
+sudo mv /var/lib/pulse/pulse.db /var/lib/pulse/pulse.db.old
+sudo install -o pulse -g pulse -m 600 /var/backups/pulse/pulse-2026-12-24.db /var/lib/pulse/pulse.db
+sudo systemctl start pulse-server
+```
+
+**업그레이드**는 백업한 뒤 바이너리만 바꿉니다. 서버를 먼저, 에이전트를 나중에 합니다. 이전 바이너리를 남겨 두면 되돌릴 수 있습니다. 되돌리기 전에 지울 설정은 [설정](#설정)에 있습니다.
+
+```bash
+sha256sum -c --ignore-missing SHA256SUMS
+sudo cp -p /usr/local/bin/pulse-server /usr/local/bin/pulse-server.prev
+sudo systemctl stop pulse-server
+sudo install -m 755 pulse-server-linux-amd64 /usr/local/bin/pulse-server
+sudo systemctl start pulse-server
+pulse-server -version
+curl --retry 10 --retry-delay 1 --retry-connrefused http://127.0.0.1:8080/healthz
+```
+
+- 데이터 파일이 손상되면 서버가 시작하자마자 끝나고 10초마다 다시 시작합니다. 위의 방법으로 백업을 놓거나, 파일을 옮기고 새로 시작합니다.
+- ext4의 fast commit을 켠 서버는 커널이 5.10.94, 5.15.27, 5.17 이상이어야 합니다. 그보다 낮으면 데이터 파일이 손상될 수 있습니다.
+
 ## 외부에서 접속하기
 
 기본 설정은 Pulse를 실행한 컴퓨터에서만 열립니다. 원격 서버의 화면은 SSH 터널로 보는 것이 가장 안전하고, 설정도 필요 없습니다.
@@ -309,6 +425,9 @@ server:
 | `make generate` | `.templ` 에서 Go 코드 생성 |
 | `make generate-check` | 생성된 코드가 최신인지 확인 |
 | `make build` | `bin/pulse-server`, `bin/pulse-agent` 빌드 |
+| `make dist` | Linux용 바이너리와 체크섬을 `dist/` 에 생성. 커밋하지 않은 변경이 있으면 경고 |
+| `make image` | `make dist` 뒤에 서버 이미지 생성 (Docker 필요) |
+| `sudo deploy/smoke.sh` | 유닛과 이미지를 실제로 실행해 검사. **버려도 되는 Linux에서만** 실행 |
 
 기술 스택: Go, [templ](https://templ.guide), [HTMX](https://htmx.org), [bbolt](https://github.com/etcd-io/bbolt), [gopsutil](https://github.com/shirou/gopsutil), [uPlot](https://github.com/leeoniya/uPlot). 포함한 웹 파일의 버전과 라이선스는 [web/static](web/static/README.md)에 있습니다.
 
@@ -324,3 +443,7 @@ server:
 - [5단계 설계](docs/stages/stage-5.md)와 [QA 보고서](docs/qa/stage-5-report.md)
 - [6단계 설계](docs/stages/stage-6.md)와 [QA 보고서](docs/qa/stage-6-report.md)
 - [개발 규칙](CLAUDE.md)
+
+## 라이선스
+
+[MIT](LICENSE). 포함한 웹 파일의 라이선스는 [web/static/LICENSES.txt](web/static/LICENSES.txt)에 있습니다.

@@ -1,0 +1,49 @@
+# /etc/systemd/system/pulse-server.service
+# 비밀값은 여기에 적지 않는다. /etc/pulse/server.env(root, 0600)에 적는다.
+[Unit]
+Description=Pulse server
+Wants=network-online.target
+After=network-online.target
+# 설정이 틀려도 고치면 스스로 살아나게 횟수 제한 없이 다시 시작한다
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+User=pulse
+Group=pulse
+ExecStart=/usr/local/bin/pulse-server
+Environment=PULSE_CONFIG=/etc/pulse/pulse.yaml
+Environment=PULSE_STORAGE_PATH=/var/lib/pulse/pulse.db
+Environment=GOMEMLIMIT=400MiB
+EnvironmentFile=-/etc/pulse/server.env
+StateDirectory=pulse
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/pulse
+UMask=0077
+
+Restart=on-failure
+RestartSec=10s
+# server.shutdown_timeout의 최댓값(60초)과 저장 마무리(10초)보다 길다
+TimeoutStopSec=90s
+MemoryMax=512M
+
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+# yes나 tmpfs로 바꾸면 /home의 디스크 용량을 틀리게 읽는다
+ProtectHome=read-only
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target

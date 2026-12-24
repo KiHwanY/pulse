@@ -22,6 +22,7 @@ func TestRunExitCodes(t *testing.T) {
 	}{
 		{"help", []string{"-h"}, nil, exitOK, "-print-config"},
 		{"print config", []string{"-print-config"}, nil, exitOK, "[REDACTED]"},
+		{"version despite bad settings", []string{"-version"}, map[string]string{"PULSE_SERVER_URL": ""}, exitOK, "pulse-agent "},
 		{"unknown flag", []string{"-nope"}, nil, exitConfig, "nope"},
 		{"positional argument", []string{"start"}, nil, exitConfig, "positional"},
 		{"no server", nil, map[string]string{"PULSE_SERVER_URL": ""}, exitConfig, "PULSE_SERVER_URL"},

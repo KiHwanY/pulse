@@ -6,7 +6,8 @@
 | --- | --- |
 | 6a (외부 접속), AC1 ~ AC12 | **통과** (macOS, 루프백, 가짜 Docker·텔레그램) |
 | 6a, AC13 [브라우저] | **일부 확인** (Chromium 기반 내장 브라우저). 비밀번호 창과 Safari는 미확인 |
-| 6b (배포), AC14 ~ AC19 | 6b에서 확인 |
+| 6b (배포), AC1 재실행·AC14·AC15 | **통과** (macOS). 아래 "6b (배포)" |
+| 6b, AC16 ~ AC19 | **미검증** (push 뒤 GitHub Actions에서 확인). 6b 완료 표시는 이 항목이 통과한 뒤 |
 
 ## 6a (외부 접속)
 
@@ -125,3 +126,100 @@ CPU 1% 미만이고, 메모리는 5단계 AC23의 기준(서버 60 MB, 에이전
 - 직접 만든 `/tmp/pulse.*` 폴더는 남지 않았다.
 - 보고서 작성 전 비교에서 `.claude/launch.json` 한 파일만 검증 시작 때와 달랐다. 시작 때는 수정 상태였고 끝에는 HEAD와 같았다. QA는 이 파일을 쓰지 않았다(검증 중 다른 세션이 되돌린 것으로 보인다). 그 밖의 추적·미추적 파일의 SHA-256은 같았다. `data/` 는 생기지 않았다.
 - DB, 로그, 스크립트, 인증서, 빌드 산출물은 저장소 밖의 임시 폴더에 있다. 커밋하지 않았다.
+
+## 6b (배포)
+
+- 일시: 2026-12-24 23:19 ~ 23:43 KST
+- 환경: macOS 26.6, arm64, Go 1.27.5 darwin/arm64, golangci-lint 2.16.0. Linux 실행 환경은 없었고 `shellcheck` 는 설치돼 있지 않았다.
+- 대상: `main` 브랜치, HEAD `e1b7a51` 위의 **커밋하지 않은 작업 트리**. 추적·미추적 파일 149개(git 무시 대상 제외)를 저장소 밖에 복사해 검사·빌드·실행했다.
+- 종합 판정: **통과** (macOS에서 확인할 수 있는 AC1, AC14, AC15). 실패 항목 없음. AC16 ~ AC19는 미검증이다.
+
+`<임시>` 는 저장소 밖의 임시 폴더다. 사용자의 Docker에는 요청을 보내지 않았고(`docker`, `make image` 를 실행하지 않음) 실제 텔레그램 API도 호출하지 않았다. Docker는 `dockermock`, 텔레그램은 `telegrammock` 만 썼다.
+
+| 기준 | 결과 | 근거 |
+| --- | --- | --- |
+| AC1 (6b 재실행) | 통과 | `make lint`: `0 issues.`, 코드 0. `make test`(`-race`): 코드 0, 테스트가 있는 패키지 16개 모두 `ok`, `DATA RACE` 0건. `make generate-check`: 코드 0, `updates=0`. `CGO_ENABLED=0 GOOS=linux` amd64·arm64의 두 바이너리 코드 0, 정적 링크 ELF. `git diff HEAD -- go.mod go.sum` 없음. `go list -deps` 에서 `ingest` 와 `web` 사이의 의존은 양쪽 모두 0건 |
+| AC14 배포물 | 통과 | 아래 "AC14" |
+| AC15 파일 검사 | 통과 | 아래 "AC15" |
+| AC16 기본 (Linux) | 미검증 (push 뒤 GitHub Actions에서 확인) | |
+| AC17 유닛 | 미검증 (push 뒤 GitHub Actions에서 확인) | `systemd-analyze` 가 없다 |
+| AC18 재시작 | 미검증 (push 뒤 GitHub Actions에서 확인) | |
+| AC19 이미지·Docker | 미검증 (push 뒤 GitHub Actions에서 확인) | 이미지를 만들지 않았다. `.dockerignore` 의 실제 동작도 미확인 |
+
+### AC14
+
+저장소를 `<임시>/rel` 에 복제하고 작업 트리를 덮어쓴 뒤, 그 복사본에서만 시험용 git 사용자로 커밋하고 태그 `v0.0.1` 을 붙였다. 이것을 이름과 길이가 다른 두 폴더에 `git clone` 해 동시에 `make dist` 를 실행했다.
+
+| 확인 | 결과 |
+| --- | --- |
+| 두 `SHA256SUMS` 비교 | 같음 (`diff` 출력 없음) |
+| 두 폴더에서 `shasum -a 256 -c SHA256SUMS` | 각각 4개 모두 `OK` |
+| `go version -m` (4개) | `mod ... v0.0.1`, `-trimpath=true`, `CGO_ENABLED=0`, `vcs.modified=false`, `GOOS=linux`, `GOARCH` 는 파일 이름과 같음. 경고 0줄 |
+| `make dist` 뒤 `git status --porcelain` | 출력 없음 (`dist/` 는 무시됨) |
+| Go 파일에 주석 한 줄을 더하고 `make dist` | 코드 0, `경고: 커밋하지 않은 변경이 들어간 빌드입니다.`, 4개 모두 `v0.0.1+dirty`, `vcs.modified=true`. 미리 둔 파일은 `dist/` 에서 지워짐 |
+| 추적하지 않는 파일만 더한 다른 폴더 | 같은 경고, `v0.0.1+dirty` |
+| `bin/pulse-server -version`, `bin/pulse-agent -version` | 각 한 줄, 코드 0, stderr 없음. `pulse-server v0.0.1 darwin/arm64 go1.27.5`. 잘못된 `PULSE_LISTEN`·`PULSE_SERVER_URL`·`PULSE_CONFIG` 를 넣어도 같음 (대조: 같은 `PULSE_LISTEN` 으로 `-print-config` 는 코드 2) |
+| `make image` 의 태그 계산 (Docker 없이 `awk`·`tr` 부분만) | 깨끗한 빌드 `v0.0.1`, 수정한 빌드 `v0.0.1-dirty` |
+
+### AC15
+
+| 확인 | 결과 |
+| --- | --- |
+| 서버 유닛과 3.7의 ini | 주석·빈 줄을 뺀 40줄이 완전히 같음 (`diff` 출력 없음) |
+| 에이전트 유닛과 표 | 3.7의 ini에 표의 차이(`EnvironmentFile`, `StateDirectory`·`PULSE_*`·작업 폴더 없음, `64MiB`·`96M`, `10s`, 이름)를 적용한 35줄과 완전히 같음 |
+| 설치 위치·권한 표 | `smoke.sh` 와 README의 `useradd` 옵션, 0755·0644·0600, 키 `pulse` 0400 안내가 표와 같음. `/var/lib/pulse` 는 `StateDirectoryMode=0700` |
+| "수집을 깨뜨리는 옵션" | 두 유닛에 `ProtectSystem=strict`, `PrivateDevices=yes`, `ProtectHome=read-only` 있음. `ProtectProc`, `DynamicUser`, 비밀값 없음 |
+| 금지 옵션 `grep` | 0줄 (코드 1) |
+| `sh -n`, `dash -n deploy/smoke.sh` | 코드 0 |
+| `.dockerignore` | 첫 규칙 `*`, 예외는 `!dist/pulse-server-linux-*`, `!deploy/state` 뿐 |
+| `/etc/pulse` 가 있을 때 | 소스에서 `cleanup` 의 `trap` 보다 앞에서 `fail` 함을 확인. 아래 모의 실행으로도 확인 |
+
+추가 확인
+
+| 확인 | 결과 |
+| --- | --- |
+| macOS에서 `deploy/smoke.sh` 실행 (root 아님) | `sh`, `dash` 모두 코드 1, `실패: Linux에서만 실행한다`. stdout 0바이트. 복사본의 파일 목록·크기·수정 시각과 `/etc/pulse` 등의 상태 변화 없음. 가짜 `docker`·`systemctl`·`useradd`·`install` 호출 0회 |
+| 모의 실행: 시스템 경로를 `<임시>` 로 바꾼 사본, `uname`·`id`·`docker`·`systemctl` 등은 가짜 | `etc/pulse` 가 있으면, 또 `var/lib/pulse` 가 있으면 각각 코드 1, 명령 호출 0회, 폴더 안의 파일 유지. 둘 다 없으면 앞의 확인을 지나 `먼저 make image 를 실행한다` 로 끝나고 변경 명령 0회. 실제 Linux 실행을 대신하지 않는다 |
+| 실행 권한 | 커밋한 복사본에서 `deploy/smoke.sh` 는 `100755` |
+| `Dockerfile` 과 3.8 | 바탕 이미지의 다이제스트 고정만 다름. 그 다이제스트는 `gcr.io` 에서 HTTP 200 (image index) |
+| `.github/workflows/check.yml` | YAML 해석 성공. `permissions` 는 `contents: read` 뿐(작업 단위 재정의 없음), `secrets`·쓰기 권한·업로드 없음, `persist-credentials: false`, `timeout-minutes: 15`, `ubuntu-24.04`·`ubuntu-24.04-arm`. 액션 2개의 해시는 `git ls-remote` 의 `v7.0.1`(checkout), `v7.1.0`(setup-go)과 같음. 단계는 3.10의 순서에 `make tools` 와 `shellcheck` 를 더한 것. Actions에서의 실행은 미확인 |
+
+### 6b 필수 시나리오
+
+서버(`127.0.0.1:18082`, 비밀번호, 수신 18083, SSE 1개)와 에이전트 `web-1` 이 각각 가짜 컨테이너 50개, 10초 주기, 빈 DB. 규칙은 `mem.used_percent` 1% 이상, `for: 10s`, `cooldown: 2m`. 23:23:01 ~ 23:29:54.
+
+| 시나리오 | 결과 |
+| --- | --- |
+| 1. 알림 상태 머신 | 통과. 임계값 [경고] 1회 뒤 [계속]은 정확히 2분 간격(2분, 4분, 6분 뒤)이고 그 사이에는 없음. `mock-01` 을 코드 1로 종료: 121초 뒤 [경고] 1회, 되살리고 121초 뒤 [복구] 1회. 임계값 규칙의 복구는 이번에 실행하지 않았다 |
+| 2. 대상 다운 | 통과. 에이전트를 `kill -9`, 두 `dockermock` 종료 50초 뒤 `web-1` 은 `down`, `main` 은 `up`, `docker` 수집은 `down`(`not_found`). `/healthz`, `/`, `/?host=web-1`, `/fragments/status`, `/api/v1/status`, `/api/v1/hosts` 모두 200, `응답 없는 호스트 1대: web-1` |
+| 3. 조회 성능 | 측정함. 아래 |
+| 4. 자원 사용량 | 통과(macOS). CPU 1% 미만, 메모리는 5단계 AC23의 기준(서버 60 MB, 에이전트 40 MB) 이하 |
+
+조회 시간: `seed -days 1 -series 50 -interval 5s`(864,000 샘플, 16,777,216 바이트), 루프백 평문, 비밀번호 켬, 각 30회, 모두 200. 1분 부하 평균 5.66.
+
+| 대상 | 중앙값 (최소 ~ 최대) | 응답 크기 |
+| --- | --- | --- |
+| `GET /api/v1/query` 24시간 (721점, `null` 아닌 점 720) | 0.71 ms (0.62 ~ 1.33) | 23,114 B |
+| `GET /?range=24h` | 0.48 ms (0.43 ~ 0.93) | 7,102 B |
+| `GET /fragments/status` | 0.45 ms (0.40 ~ 0.55) | 1,909 B |
+
+자원(`/usr/bin/time -l`). 측정 끝의 1분 부하 평균은 확인하지 않았다. SSE 이벤트 40개, `dockermock` 이 받은 3,656건은 모두 `GET`.
+
+| 프로세스 | 측정 시간(초) | user + sys (초) | CPU (코어 1개 기준) | 최대 RSS (바이트) | peak footprint (바이트) |
+| --- | --- | --- | --- | --- | --- |
+| 서버 | 415.40 | 0.29 + 0.38 | 0.161 % | 24,035,328 | 13,632,184 |
+| 에이전트 | 365.29 | 0.16 + 0.26 | 0.115 % | 21,594,112 | 13,681,312 |
+
+### 6b 실패 항목 재현 절차
+
+실패 항목 없음. 검증 스크립트의 오류 때문에 다시 실행한 것이 있다.
+
+- 필수 시나리오의 첫 실행은 환경변수에서 `PATH` 를 빼 macOS의 네트워크 수집(`netstat`)이 실패해 중단했다.
+- 두 번째 실행은 첫 실행의 서버가 남아 포트를 점유한 채 시작돼 중단했다(기록한 PID가 `time` 이었다). 임시 폴더의 실행 파일인 것을 확인해 PID로 종료한 뒤, 세 번째 실행의 결과를 위에 적었다.
+- 조회 시간의 첫 시도는 셸 변수 이름 충돌과 설정 파일 혼입으로 측정되지 않아 다시 실행했다.
+
+### 6b 프로세스 정리 확인
+
+- QA가 띄운 프로세스는 모두 PID로 종료했다. 끝에 임시 폴더의 실행 파일이나 스크립트로 남은 프로세스가 없고 18080 ~ 18099에 리슨이 없다. 이름 기반 일괄 종료는 쓰지 않았다.
+- 시작할 때 18080·18081에는 QA가 띄우지 않은 `pulse-server` 가, 8081에는 다른 프로그램이 리슨 중이어서 건드리지 않고 다른 포트를 썼다.
+- 검증 전후로 저장소의 149개 파일의 SHA-256과 `git status` 가 같았다(이 보고서를 쓰기 전 비교). 저장소에는 커밋·태그를 만들지 않았다.

@@ -13,7 +13,6 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
-	"runtime/debug"
 	"strings"
 	"syscall"
 	"time"
@@ -83,6 +82,7 @@ func run(ctx context.Context, args []string, lookup setting.LookupEnv, stdout, s
 	configPath := flags.String("config", "", "설정 파일 경로 (기본: PULSE_CONFIG, 없으면 ./pulse.yaml)")
 	printConfig := flags.Bool("print-config", false, "비밀값을 가린 최종 설정을 JSON으로 출력하고 종료")
 	testTelegram := flags.Bool("test-telegram", false, "텔레그램으로 시험 메시지 하나를 보내고 종료")
+	showVersion := flags.Bool("version", false, "버전을 출력하고 종료")
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			flags.SetOutput(stdout)
@@ -93,6 +93,12 @@ func run(ctx context.Context, args []string, lookup setting.LookupEnv, stdout, s
 	}
 	if flags.NArg() > 0 {
 		return configError{errors.New("unexpected positional arguments")}
+	}
+	if *showVersion { // 설정이 잘못돼 있어도 확인할 수 있게 먼저 처리한다
+		if _, err := fmt.Fprintln(stdout, setting.VersionLine("pulse-server")); err != nil {
+			return fmt.Errorf("print version: %w", err)
+		}
+		return nil
 	}
 
 	path, err := config.ResolvePath(*configPath, lookup)
@@ -232,7 +238,7 @@ func runServer(ctx context.Context, cfg config.Config, logger *slog.Logger) erro
 
 	received := make(chan struct{})
 	stop := pipeline.start(runCtx, received)
-	logger.Info("server started", slog.String("addr", ln.Addr().String()), slog.String("version", version()),
+	logger.Info("server started", slog.String("addr", ln.Addr().String()), slog.String("version", setting.Version()),
 		slog.String("host", host), slog.Duration("interval", cfg.Collector.Interval),
 		slog.Bool("password", cfg.Server.Password.IsSet()), slog.Bool("tls", cert != nil))
 
@@ -450,12 +456,4 @@ func waitFor(done <-chan error, what string) error {
 	case <-timer.C:
 		return fmt.Errorf("%s: %w", what, errWaitTimeout)
 	}
-}
-
-func version() string {
-	info, ok := debug.ReadBuildInfo()
-	if !ok {
-		return "unknown"
-	}
-	return info.Main.Version
 }
