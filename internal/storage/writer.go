@@ -26,10 +26,11 @@ const (
 
 // WriterOptions는 Writer의 설정이다.
 type WriterOptions struct {
-	Retention time.Duration // 0이면 삭제하지 않는다
-	Interval  time.Duration // 이 서버의 수집 주기. 저장이 늦는지 판단하는 기준이다
-	Read      func() (wall time.Time, mono time.Duration)
-	Logger    *slog.Logger
+	Retention       time.Duration // 원본. 0이면 삭제하지 않는다
+	RollupRetention time.Duration // 1시간 요약. 0이면 삭제하지 않는다
+	Interval        time.Duration // 이 서버의 수집 주기. 저장이 늦는지 판단하는 기준이다
+	Read            func() (wall time.Time, mono time.Duration)
+	Logger          *slog.Logger
 }
 
 // WriterStatus는 저장 상태다.
@@ -329,7 +330,7 @@ func (w *Writer) maintain(ctx context.Context) {
 	wall, mono := w.opts.Read()
 	request := MaintainRequest{Now: wall}
 	if w.clock.trusted(wall, mono) {
-		request.Retention = w.opts.Retention
+		request.Retention, request.RollupRetention = w.opts.Retention, w.opts.RollupRetention
 	}
 	if _, err := w.store.Maintain(ctx, request); err != nil && ctx.Err() == nil {
 		w.opts.Logger.Warn("storage maintenance failed", slog.Any("error", err))

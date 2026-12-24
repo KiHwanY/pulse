@@ -192,13 +192,15 @@ func serve(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 		return errors.Join(err, store.Close())
 	}
 	handler, err := web.NewHandler(web.Deps{
-		Logger:   logger,
-		Static:   static,
-		Location: cfg.Display.Location,
-		Now:      time.Now,
-		Store:    store,
-		Status:   pipeline.status,
-		Done:     runCtx.Done(),
+		Logger:          logger,
+		Static:          static,
+		Location:        cfg.Display.Location,
+		Now:             time.Now,
+		Store:           store,
+		Retention:       cfg.Storage.Retention,
+		RollupRetention: cfg.Storage.RollupRetention,
+		Status:          pipeline.status,
+		Done:            runCtx.Done(),
 	})
 	if err != nil {
 		return errors.Join(err, store.Close())
@@ -311,7 +313,10 @@ func newPipeline(cfg config.Config, host string, store storage.Store, alertState
 ) (*pipeline, error) {
 	interval := cfg.Collector.Interval
 	p := &pipeline{store: store}
-	p.writer = storage.NewWriter(store, storage.WriterOptions{Retention: cfg.Storage.Retention, Interval: interval, Read: read, Logger: logger})
+	p.writer = storage.NewWriter(store, storage.WriterOptions{
+		Retention: cfg.Storage.Retention, RollupRetention: cfg.Storage.RollupRetention,
+		Interval: interval, Read: read, Logger: logger,
+	})
 	var err error
 	p.hosts, err = hosts.New(hosts.Options{
 		Local: host, Interval: interval, Names: cfg.Ingest.Hosts,

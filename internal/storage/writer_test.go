@@ -24,6 +24,7 @@ type fakeStore struct {
 	saved      []Batch
 	attempts   []time.Time
 	retentions []time.Duration
+	rollups    []time.Duration
 	alerts     []string
 	alertFail  error
 }
@@ -49,6 +50,7 @@ func (f *fakeStore) Maintain(_ context.Context, r MaintainRequest) (bool, error)
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.retentions = append(f.retentions, r.Retention)
+	f.rollups = append(f.rollups, r.RollupRetention)
 	return false, errors.New("maintenance failures must not stop writing")
 }
 
@@ -74,10 +76,10 @@ func startWriter(t *testing.T, s Store) (w *Writer, stop func() error) {
 	t.Helper()
 	start := time.Now()
 	w = NewWriter(s, WriterOptions{
-		Retention: 24 * time.Hour,
-		Interval:  10 * time.Second,
-		Read:      func() (time.Time, time.Duration) { return at(0, 0, 0).Add(time.Since(start)), time.Since(start) },
-		Logger:    slog.New(slog.DiscardHandler),
+		Retention: 24 * time.Hour, RollupRetention: 48 * time.Hour,
+		Interval: 10 * time.Second,
+		Read:     func() (time.Time, time.Duration) { return at(0, 0, 0).Add(time.Since(start)), time.Since(start) },
+		Logger:   slog.New(slog.DiscardHandler),
 	})
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
@@ -280,6 +282,9 @@ func TestWriterDelaysRetentionUntilClockIsTrusted(t *testing.T) {
 		}
 		if store.retentions[59] != 0 {
 			t.Error("retention started before one hour")
+		}
+		if slices.ContainsFunc(store.rollups[:60], func(d time.Duration) bool { return d != 0 }) || store.rollups[60] != 48*time.Hour {
+			t.Errorf("rollup retention = %v, want 48h only after one hour", store.rollups)
 		}
 		if err := stop(); err != nil {
 			t.Errorf("Run: %v", err)

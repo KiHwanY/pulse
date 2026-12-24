@@ -42,6 +42,14 @@ func TestCrashChild(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
+		// 요약 하나를 지우고 다시 채워, 채우는 도중에도 죽게 한다.
+		if seq%70 == 69 {
+			dropRollups(t, b, at(0, 0, 0))
+			b.rolledUpTo = 0
+			if _, err := b.Maintain(t.Context(), MaintainRequest{Now: at(0, 0, 0)}); err != nil {
+				t.Fatal(err)
+			}
+		}
 	}
 }
 
@@ -67,7 +75,12 @@ func TestCrashRecovery(t *testing.T) {
 					t.Fatalf("point %d = %+v", seq, p)
 				}
 			}
+			checkRollups(t, b)
 			mustAppend(t, b, cpuBatch(crashTime(last+10), 1))
+			maintainAll(t, b, MaintainRequest{Now: crashTime(last + 1000)})
+			if n := checkRollups(t, b); n != 0 || bucketKeys(t, b, bucketRollup) == 0 {
+				t.Errorf("%d blocks have no rollup after maintenance", n)
+			}
 		})
 	}
 }

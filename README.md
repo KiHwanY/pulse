@@ -13,15 +13,15 @@ Go 바이너리 하나로 실행하는 경량 셀프호스팅 서버·Docker 모
 | 2. 대시보드 | 차트, 실시간 갱신, 기간 선택 | 완료 |
 | 3. 알림 | 임계값 규칙, 텔레그램 알림·복구 알림 | 완료 |
 | 4. 다중 호스트 | 에이전트 분리, 토큰 인증, 호스트 상태 | 완료 |
-| 5. 컨테이너·보존 | Docker 지표, 다운샘플링 | 예정 |
+| 5. 컨테이너·보존 | 1시간 요약과 90일 보존, Docker 지표 | 보존 완료, Docker 예정 |
 | 6. 배포·운영 | systemd, Dockerfile, 대시보드 인증 | 예정 |
 
 ## 지금 동작하는 것
 
-- CPU·메모리·스왑·디스크·네트워크를 10초마다 수집해 파일 하나에 저장하고, 보존 기간(기본 7일)이 지나면 삭제
+- CPU·메모리·스왑·디스크·네트워크를 10초마다 수집해 파일 하나에 저장. 원본은 7일, 1시간마다의 평균·최소·최대는 90일 보관한 뒤 삭제(기본값)
 - 항목 하나가 실패하거나 멈춰도 나머지는 계속 수집
 - 지표 조회 JSON API
-- `/`: 현재 값과 수집·저장 상태, 최근 1시간·24시간·7일 차트. 새로고침 없이 갱신
+- `/`: 현재 값과 수집·저장 상태, 최근 1시간·24시간·7일·30일·90일 차트. 새로고침 없이 갱신
   - 실패하거나 오래된 값은 숨기고 이유를 표시. 데이터가 없는 구간은 차트에서 비워 둠
   - 차트에는 선택한 디스크와 네트워크를 하나씩 표시. 좁은 화면과 다크 모드 지원
   - 실시간 연결은 전체 4개까지. 탭을 더 열면 `지금 갱신` 버튼으로 갱신
@@ -61,7 +61,8 @@ make build
 | `collector.interval` | `PULSE_COLLECT_INTERVAL` | `10s` | `5s` ~ `60s` 중 60초를 나누어떨어뜨리는 값 |
 | `collector.host` | `PULSE_HOST_NAME` | 시스템 호스트 이름 | 지표에 붙는 이름 |
 | `storage.path` | `PULSE_STORAGE_PATH` | `data/pulse.db` | 데이터 파일 경로 (실행 폴더 기준) |
-| `storage.retention` | `PULSE_STORAGE_RETENTION` | `168h` | `24h` ~ `336h` |
+| `storage.retention` | `PULSE_STORAGE_RETENTION` | `168h` | 원본. `24h` ~ `336h` |
+| `storage.rollup_retention` | `PULSE_STORAGE_ROLLUP_RETENTION` | `2160h` | 1시간 요약. `storage.retention` ~ `8784h` |
 | `alerts.rules` | 없음 | 아래 참고 | 규칙 최대 20개 |
 | (환경변수 전용) | `PULSE_TELEGRAM_BOT_TOKEN` | 없음 | 텔레그램 봇 토큰 |
 | (환경변수 전용) | `PULSE_TELEGRAM_CHAT_ID` | 없음 | 알림을 받을 대화의 숫자 ID 또는 `@채널이름` |
@@ -70,7 +71,10 @@ make build
 | `ingest.tls_cert`, `ingest.tls_key` | `PULSE_INGEST_TLS_CERT`, `PULSE_INGEST_TLS_KEY` | 없음 | 인증서와 키의 PEM 파일 경로 |
 | (환경변수 전용) | `PULSE_AGENT_TOKEN` | 없음 | 에이전트와 함께 쓰는 32~256자 토큰. `ingest.listen` 이 있으면 필수 |
 
-- `storage.retention` 을 줄이면 기간을 넘긴 데이터가 시작 후 약 1시간 뒤부터 차례로 삭제되며 되돌릴 수 없습니다.
+- `storage.retention` 이나 `storage.rollup_retention` 을 줄이면 기간을 넘긴 데이터가 시작 후 약 1시간 뒤부터 차례로 삭제되며 되돌릴 수 없습니다.
+- 데이터 파일은 지운 만큼 줄지 않습니다. 빈 곳은 새 데이터가 다시 씁니다.
+- 원본 보존 기간보다 긴 차트는 1시간 요약으로 그립니다. 요약 기능이 없던 버전에서 올리면 남아 있는 원본의 요약을 차례로 만듭니다. 기본 설정이면 7일분에 약 30분이고, 보존 기간이나 수집 주기가 길면 그만큼 오래 걸립니다. 그보다 앞의 데이터는 생기지 않습니다.
+- 이전 버전으로 되돌리려면 `storage.rollup_retention` 을 `pulse.yaml` 에서 지우고 이전 프로그램을 실행합니다. 데이터 파일은 그대로 쓸 수 있습니다. 되돌린 직후 에이전트가 늦게 보낸 값은 앞선 약 3시간의 요약에 반영되지 않을 수 있습니다.
 - `collector.host` 를 바꾸면 새 이름으로 저장됩니다. 이전 데이터는 이전 이름으로 조회합니다.
 - 다른 위치의 설정 파일은 `-config <경로>` 또는 `PULSE_CONFIG` 로 지정합니다.
 - `./bin/pulse-server -print-config` 는 토큰을 가린 최종 설정을 출력합니다.
@@ -110,7 +114,7 @@ make build
 - 8081 포트는 방화벽에서 에이전트의 IP에만 여는 것을 권합니다.
 - 토큰을 가진 쪽은 목록의 어떤 이름으로도 값을 보낼 수 있습니다. 에이전트를 설치한 서버가 침해되면 토큰을 바꾸세요.
 - 호스트를 빼려면 `ingest.hosts` 에서 지우고 다시 시작합니다. 저장된 값은 보존 기간이 지나면 삭제됩니다.
-- 데이터는 7일에 시계열당 약 1 MB입니다. 6대면 약 300 MB(호스트당 시계열 50개), 최대인 16대면 약 1.4 GB(85개)로 추정합니다.
+- 데이터는 7일에 시계열당 약 1 MB입니다. 6대면 약 300 MB(호스트당 시계열 50개), 최대인 16대면 약 1.4 GB(85개)로 추정합니다. 90일의 1시간 요약은 원본의 약 10 %가 더 듭니다.
 - 두 서버의 시계가 60초 넘게 다르면 값을 저장하지 않고 화면에 표시합니다. NTP를 켜 두세요. 모든 호스트에 시계 문구가 나오면 Pulse 서버의 시계를 확인하세요.
 - 새 버전으로 바꿀 때는 서버를 먼저 바꾸고 에이전트를 바꿉니다.
 
@@ -183,7 +187,7 @@ make build
 | `GET /api/v1/series` | 저장된 지표 목록 (`host` 로 거르기) |
 | `GET /api/v1/query` | 지표의 구간별 평균·최소·최대 |
 
-`query` 는 `metric` 이 필수이고 `label`, `host`, `from`, `to`(RFC 3339), `step`(예: `1m`)을 받습니다. 기본은 최근 1시간이며 한 번에 7일, 2,000점까지 조회합니다. 데이터가 없는 구간은 `null` 입니다.
+`query` 는 `metric` 이 필수이고 `label`, `host`, `from`, `to`(RFC 3339), `step`(예: `1m`)을 받습니다. 기본은 최근 1시간이며 한 번에 366일, 2,000점까지 조회합니다. `step` 이 1시간보다 크면 1시간의 배수여야 합니다. 원본이 지워진 구간은 `step` 이 1시간 이상일 때만 값이 나옵니다. 데이터가 없는 구간은 `null` 입니다.
 
 ```bash
 curl 'http://localhost:8080/api/v1/query?metric=cpu.usage_percent'
@@ -222,4 +226,5 @@ ssh -L 8080:127.0.0.1:8080 user@server
 - [2단계 설계](docs/stages/stage-2.md)와 [QA 보고서](docs/qa/stage-2-report.md)
 - [3단계 설계](docs/stages/stage-3.md)와 [QA 보고서](docs/qa/stage-3-report.md)
 - [4단계 설계](docs/stages/stage-4.md)와 [QA 보고서](docs/qa/stage-4-report.md)
+- [5단계 설계](docs/stages/stage-5.md)와 [QA 보고서](docs/qa/stage-5-report.md)(보존까지)
 - [개발 규칙](CLAUDE.md)

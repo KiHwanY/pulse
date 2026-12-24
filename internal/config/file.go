@@ -30,8 +30,9 @@ type fileConfig struct {
 		Host     *string `yaml:"host"`
 	} `yaml:"collector"`
 	Storage struct {
-		Path      *string `yaml:"path"`
-		Retention *string `yaml:"retention"`
+		Path            *string `yaml:"path"`
+		Retention       *string `yaml:"retention"`
+		RollupRetention *string `yaml:"rollup_retention"`
 	} `yaml:"storage"`
 	Ingest struct {
 		Listen  *string  `yaml:"listen"`

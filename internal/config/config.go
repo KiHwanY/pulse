@@ -29,6 +29,7 @@ const (
 	envTimezone         = "PULSE_TIMEZONE"
 	envStoragePath      = "PULSE_STORAGE_PATH"
 	envStorageRetention = "PULSE_STORAGE_RETENTION"
+	envRollupRetention  = "PULSE_STORAGE_ROLLUP_RETENTION"
 	envTelegramBotToken = "PULSE_TELEGRAM_BOT_TOKEN"
 	envTelegramChatID   = "PULSE_TELEGRAM_CHAT_ID"
 	envTelegramAPIURL   = "PULSE_TELEGRAM_API_URL"
@@ -40,6 +41,7 @@ const (
 	maxShutdownTimeout = 60 * time.Second
 	minRetention       = 24 * time.Hour
 	maxRetention       = 336 * time.Hour
+	maxRollupRetention = 366 * 24 * time.Hour
 
 	// DefaultTelegramAPIURL은 텔레그램의 공식 주소다.
 	DefaultTelegramAPIURL = "https://api.telegram.org"
@@ -94,16 +96,18 @@ func (c CollectorConfig) MarshalJSON() ([]byte, error) {
 
 // StorageConfig는 저장소 설정이다.
 type StorageConfig struct {
-	Path      string
-	Retention time.Duration
+	Path            string
+	Retention       time.Duration // 원본
+	RollupRetention time.Duration // 1시간 요약
 }
 
 // MarshalJSON은 기간을 문자열로 출력한다.
 func (c StorageConfig) MarshalJSON() ([]byte, error) {
 	return json.Marshal(struct {
-		Path      string `json:"path"`
-		Retention string `json:"retention"`
-	}{c.Path, c.Retention.String()})
+		Path            string `json:"path"`
+		Retention       string `json:"retention"`
+		RollupRetention string `json:"rollup_retention"`
+	}{c.Path, c.Retention.String(), c.RollupRetention.String()})
 }
 
 // IngestConfig는 에이전트의 보고를 받는 서버의 설정이다. Listen이 비어 있으면
@@ -177,6 +181,7 @@ func Load(path string, lookup setting.LookupEnv) (Config, error) {
 		interval:        "10s",
 		storagePath:     "data/pulse.db",
 		retention:       "168h",
+		rollupRetention: "2160h",
 		telegramAPIURL:  DefaultTelegramAPIURL,
 	}
 	if path != "" {
@@ -201,6 +206,7 @@ type rawConfig struct {
 	hostName        string
 	storagePath     string
 	retention       string
+	rollupRetention string
 	ingest          IngestConfig
 	rules           *[]fileRule // nil이면 기본 규칙
 	telegramToken   setting.Secret
@@ -219,6 +225,7 @@ func (r *rawConfig) applyFile(f fileConfig) {
 	override(&r.hostName, f.Collector.Host)
 	override(&r.storagePath, f.Storage.Path)
 	override(&r.retention, f.Storage.Retention)
+	override(&r.rollupRetention, f.Storage.RollupRetention)
 	override(&r.ingest.Listen, f.Ingest.Listen)
 	override(&r.ingest.TLSCert, f.Ingest.TLSCert)
 	override(&r.ingest.TLSKey, f.Ingest.TLSKey)
@@ -243,6 +250,7 @@ func (r *rawConfig) applyEnv(lookup setting.LookupEnv) {
 		setting.EnvHostName:        &r.hostName,
 		envStoragePath:             &r.storagePath,
 		envStorageRetention:        &r.retention,
+		envRollupRetention:         &r.rollupRetention,
 		envTelegramAPIURL:          &r.telegramAPIURL,
 		envIngestListen:            &r.ingest.Listen,
 		envIngestTLSCert:           &r.ingest.TLSCert,
@@ -304,6 +312,12 @@ func (r *rawConfig) validate() (Config, error) {
 	retention, err := time.ParseDuration(r.retention)
 	if err != nil || retention < minRetention || retention > maxRetention || retention%time.Hour != 0 {
 		errs = append(errs, fmt.Errorf("storage.retention (%s): must be whole hours between 24h and 336h", envStorageRetention))
+		retention = minRetention // 아래 비교에서 같은 잘못을 두 번 알리지 않는다
+	}
+	// 요약이 원본보다 먼저 지워지면 그 사이의 시간은 다시 만들 수 없다.
+	rollupRetention, err := time.ParseDuration(r.rollupRetention)
+	if err != nil || rollupRetention < retention || rollupRetention > maxRollupRetention || rollupRetention%time.Hour != 0 {
+		errs = append(errs, fmt.Errorf("storage.rollup_retention (%s): must be whole hours between storage.retention and 8784h", envRollupRetention))
 	}
 
 	rules, ruleErrs := parseRules(r.rules, interval)
@@ -319,7 +333,7 @@ func (r *rawConfig) validate() (Config, error) {
 		Log:       log,
 		Display:   DisplayConfig{Timezone: r.timezone, Location: location},
 		Collector: CollectorConfig{Interval: interval, Host: r.hostName},
-		Storage:   StorageConfig{Path: r.storagePath, Retention: retention},
+		Storage:   StorageConfig{Path: r.storagePath, Retention: retention, RollupRetention: rollupRetention},
 		Ingest: IngestConfig{
 			Listen: r.ingest.Listen, Hosts: append([]string{}, r.ingest.Hosts...),
 			TLSCert: r.ingest.TLSCert, TLSKey: r.ingest.TLSKey,

@@ -48,7 +48,9 @@ type AppendResult struct {
 type Query struct {
 	Key      SeriesKey
 	From, To time.Time
-	Step     time.Duration // 0이면 원본, 아니면 1초 이상의 정수 초
+	// 0이면 원본, 아니면 1초 이상의 정수 초다. 1시간 이상이면 1시간의 배수여야
+	// 하고, From과 To를 바깥쪽 정시로 넓히며 원본이 지워진 시간은 요약을 읽는다.
+	Step time.Duration
 }
 
 // Point는 집계 구간 하나다.
@@ -60,8 +62,9 @@ type Point struct {
 
 // MaintainRequest는 정리 작업의 기준이다.
 type MaintainRequest struct {
-	Now       time.Time
-	Retention time.Duration // 0이면 삭제하지 않는다
+	Now             time.Time
+	Retention       time.Duration // 원본. 0이면 삭제하지 않는다
+	RollupRetention time.Duration // 요약과 쓰지 않는 이름. 0이면 삭제하지 않는다
 }
 
 // Stats는 저장소의 크기 정보다.
@@ -81,7 +84,7 @@ type Store interface {
 	Range(ctx context.Context, q Query) ([]Point, error)
 	// Series는 호스트의 시계열을 이름순으로 반환한다. host가 비어 있으면 전부다.
 	Series(ctx context.Context, host string) ([]SeriesKey, error)
-	// Maintain은 블록 정리나 삭제를 최대 1개 하고, 남은 일이 있으면 true를
+	// Maintain은 블록 정리, 요약, 삭제 중 하나만 하고, 남은 일이 있으면 true를
 	// 반환한다.
 	Maintain(ctx context.Context, r MaintainRequest) (more bool, err error)
 	Stats(ctx context.Context) (Stats, error)

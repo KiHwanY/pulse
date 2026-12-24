@@ -17,11 +17,14 @@ import (
 const (
 	maxConcurrentQueries = 4
 	queryTimeout         = 5 * time.Second
-	maxQueryPeriod       = 7 * 24 * time.Hour
+	maxQueryPeriod       = 366 * 24 * time.Hour
 	maxQueryPoints       = 2000
 	autoStepPoints       = 1100
 	maxStep              = 24 * time.Hour
 	maxNameLength        = 255
+	// 원본 보존 기간과 똑같은 기간의 화면이 요청하는 사이의 몇 초 때문에 1시간
+	// 간격으로 바뀌지 않게 하는 여유다. 원본은 블록이 끝나야 지워진다.
+	rawMargin = 2 * time.Hour
 )
 
 var errHostNotFound = errors.New("no such host")
@@ -119,7 +122,7 @@ func parseParams(rawQuery string, allowed ...string) (map[string]string, error) 
 // parseQuery는 step을 그 호스트의 수집 주기에 맞춘다. 더 잘게 나누면 점 사이가
 // 모두 비어 보인다. 목록에서 뺀 호스트의 지난 값도 조회할 수 있으며 이 서버의
 // 주기를 쓴다.
-func parseQuery(rawQuery string, now time.Time, data StatusData) (storage.Query, error) {
+func parseQuery(rawQuery string, now time.Time, data StatusData, retention time.Duration) (storage.Query, error) {
 	params, err := parseParams(rawQuery, "metric", "label", "host", "from", "to", "step")
 	if err != nil {
 		return storage.Query{}, err
@@ -152,17 +155,24 @@ func parseQuery(rawQuery string, now time.Time, data StatusData) (storage.Query,
 		return q, paramError{"from", "must be before to"}
 	}
 	if q.To.Sub(q.From) > maxQueryPeriod {
-		return q, paramError{"from", "period must be at most 7 days"}
+		return q, paramError{"from", "period must be at most 366 days"}
 	}
 
 	text, given := params["step"]
 	if !given {
-		q.Step = autoStep(q.From, q.To, interval)
+		smallest := interval
+		if q.From.Before(now.Truncate(time.Second).Add(-retention - rawMargin)) {
+			smallest = time.Hour // 앞부분은 원본이 지워져 1시간 요약만 있다
+		}
+		q.Step = autoStep(q.From, q.To, smallest)
 		return q, nil
 	}
 	q.Step, err = time.ParseDuration(text)
 	if err != nil || q.Step%time.Second != 0 || q.Step < interval || q.Step > maxStep {
 		return q, paramError{"step", "must be whole seconds between the collection interval and 24h"}
+	}
+	if q.Step > time.Hour && q.Step%time.Hour != 0 {
+		return q, paramError{"step", "must be whole hours above 1h"}
 	}
 	if countPoints(q.From, q.To, q.Step) > maxQueryPoints {
 		return q, paramError{"step", "is too small for the period; at most 2000 points are returned"}
@@ -188,17 +198,19 @@ func parseTime(params map[string]string, name string, fallback time.Time) (time.
 	return t, nil
 }
 
-// autoStep은 점이 autoStepPoints개 이하가 되는 가장 작은 간격을 고른다.
-func autoStep(from, to time.Time, interval time.Duration) time.Duration {
+// autoStep은 smallest 이상에서 점이 autoStepPoints개 이하가 되는 가장 작은
+// 간격을 고른다.
+func autoStep(from, to time.Time, smallest time.Duration) time.Duration {
 	for _, step := range []time.Duration{
-		interval, 10 * time.Second, 30 * time.Second, time.Minute, 2 * time.Minute,
+		smallest, 10 * time.Second, 30 * time.Second, time.Minute, 2 * time.Minute,
 		5 * time.Minute, 10 * time.Minute, 15 * time.Minute, 30 * time.Minute,
+		time.Hour, 2 * time.Hour, 3 * time.Hour, 6 * time.Hour, 12 * time.Hour,
 	} {
-		if step >= interval && countPoints(from, to, step) <= autoStepPoints {
+		if step >= smallest && countPoints(from, to, step) <= autoStepPoints {
 			return step
 		}
 	}
-	return time.Hour
+	return maxStep
 }
 
 // firstPoint는 from이 속한 구간의 시작이다. 구간은 Unix 시각의 배수다.
@@ -231,7 +243,7 @@ type queryResponse struct {
 }
 
 func (h *handler) apiQuery(ctx context.Context, w http.ResponseWriter, r *http.Request) error {
-	q, err := parseQuery(r.URL.RawQuery, h.Now(), h.Status())
+	q, err := parseQuery(r.URL.RawQuery, h.Now(), h.Status(), h.Retention)
 	if err != nil {
 		return err
 	}

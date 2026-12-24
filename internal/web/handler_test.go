@@ -19,13 +19,15 @@ func testDeps(t *testing.T) Deps {
 		t.Fatal(err)
 	}
 	return Deps{
-		Logger:   slog.New(slog.DiscardHandler),
-		Static:   static,
-		Location: time.FixedZone("KST", 9*60*60),
-		Now:      time.Now,
-		Store:    &fakeStore{},
-		Status:   emptyStatus,
-		Done:     t.Context().Done(),
+		Logger:          slog.New(slog.DiscardHandler),
+		Static:          static,
+		Location:        time.FixedZone("KST", 9*60*60),
+		Now:             time.Now,
+		Store:           &fakeStore{},
+		Retention:       7 * 24 * time.Hour,
+		RollupRetention: 90 * 24 * time.Hour,
+		Status:          emptyStatus,
+		Done:            t.Context().Done(),
 	}
 }
 

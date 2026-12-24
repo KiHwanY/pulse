@@ -556,17 +556,25 @@ type chartSeries struct {
 
 type pageParams struct{ span, disk, net, host string }
 
-func rangeSeconds(name string) (int64, bool) {
-	switch name {
-	case "1h":
-		return 3600, true
-	case "24h":
-		return 24 * 3600, true
-	case "7d":
-		return 7 * 24 * 3600, true
-	default:
-		return 0, false
+type pageRange struct {
+	name, label string
+	period      time.Duration
+}
+
+func pageRanges() []pageRange {
+	const day = 24 * time.Hour
+	return []pageRange{
+		{"1h", "1시간", time.Hour}, {"24h", "24시간", day}, {"7d", "7일", 7 * day}, {"30d", "30일", 30 * day}, {"90d", "90일", 90 * day},
 	}
+}
+
+func rangeSeconds(name string) (int64, bool) {
+	for _, r := range pageRanges() {
+		if r.name == name {
+			return int64(r.period / time.Second), true
+		}
+	}
+	return 0, false
 }
 
 func parsePage(rawQuery string) (pageParams, error) {
@@ -579,7 +587,7 @@ func parsePage(rawQuery string) (pageParams, error) {
 		p.span = span
 	}
 	if _, ok := rangeSeconds(p.span); !ok {
-		return pageParams{}, paramError{"range", "must be 1h, 24h or 7d"}
+		return pageParams{}, paramError{"range", "must be 1h, 24h, 7d, 30d or 90d"}
 	}
 	return p, nil
 }
@@ -654,9 +662,13 @@ func (h *handler) pageView(params pageParams, data StatusData, host hosts.Status
 			page.Hosts = append(page.Hosts, link)
 		}
 	}
-	for _, l := range []rangeLink{{Label: "1시간", URL: "1h"}, {Label: "24시간", URL: "24h"}, {Label: "7일", URL: "7d"}} {
+	for _, r := range pageRanges() {
+		// 7일은 보존 기간이 더 짧아도 늘 보여 왔다.
+		if r.period > 7*24*time.Hour && r.period > h.RollupRetention {
+			continue
+		}
 		page.Ranges = append(page.Ranges, rangeLink{
-			l.Label, withQuery("/", "range", l.URL, "disk", disk, "net", net, "host", page.HostParam), l.URL == params.span,
+			r.label, withQuery("/", "range", r.name, "disk", disk, "net", net, "host", page.HostParam), r.name == params.span,
 		})
 	}
 

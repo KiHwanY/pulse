@@ -35,8 +35,11 @@ const (
 type Bolt struct {
 	db *bbolt.DB
 
-	writeMu sync.Mutex // Append를 한 번에 하나로 제한하고 stale을 보호한다
+	writeMu sync.Mutex // Append와 Maintain을 한 번에 하나로 제한하고 아래 둘을 보호한다
 	stale   bool       // 커밋 결과가 불확실해 이름표를 다시 읽어야 한다
+	// 이 시각 앞의 블록은 모두 요약이 있다. 저장하지 않으므로 열 때마다 처음부터
+	// 확인한다. 이전 버전으로 되돌린 동안 빠진 요약도 그렇게 찾는다.
+	rolledUpTo int64
 
 	mu    sync.RWMutex // names를 보호한다
 	names nameTable
@@ -47,7 +50,27 @@ var _ Store = (*Bolt)(nil)
 // nameTable은 이름에서 ID를 찾는 표다. 커밋된 내용만 담는다.
 type nameTable struct {
 	hosts  map[string]uint32
-	series map[SeriesKey]uint32
+	series map[SeriesKey]seriesInfo
+}
+
+type seriesInfo struct {
+	id      uint32
+	lastDay int64
+}
+
+// seriesRef는 ID로 찾은 시계열이다.
+type seriesRef struct {
+	key     SeriesKey
+	host    uint32
+	lastDay int64
+}
+
+func (n nameTable) byID() map[uint32]seriesRef {
+	out := make(map[uint32]seriesRef, len(n.series))
+	for key, info := range n.series {
+		out[info.id] = seriesRef{key, n.hosts[key.Host], info.lastDay}
+	}
+	return out
 }
 
 // OpenBolt는 데이터베이스를 연다. 파일과 상위 폴더가 없으면 만든다. 에러에는
@@ -99,11 +122,101 @@ func (b *Bolt) initialize() error {
 			return fmt.Errorf("create database format: %w", err)
 		}
 	}
+	if err := b.upgrade(time.Now()); err != nil {
+		return fmt.Errorf("upgrade database: %w", err)
+	}
 	return b.reloadNames()
 }
 
+// upgrade는 이전 버전이 만든 파일에 rollup 버킷과 last_day를 더한다. 이전
+// 버전은 last_day를 고치지 않으므로, 되돌렸다가 다시 올린 파일에서는 정리되지
+// 않은 값의 날짜로 올린다. 정리된 값의 날짜는 요약을 채울 때 올린다(rollUp).
+// 할 일이 없으면 쓰기 트랜잭션을 열지 않는다.
+func (b *Bolt) upgrade(now time.Time) error {
+	old := map[uint32]seriesRecord{}
+	ready := false
+	day := floorTo(now.Unix(), daySeconds) / daySeconds
+	err := b.db.View(func(tx *bbolt.Tx) error {
+		ready = tx.Bucket([]byte(bucketRollup)) != nil
+		// 시계가 뒤로 간 채로 열어도 데이터가 있는 이름을 오래된 것으로 보지 않는다.
+		first, last, err := dataBounds(tx.Bucket([]byte(bucketChunk)), tx.Bucket([]byte(bucketRecent)))
+		if err != nil {
+			return err
+		}
+		if first <= last {
+			day = max(day, last/daySeconds)
+		}
+		recentDays := map[uint32]int64{}
+		err = scanTimes(tx.Bucket([]byte(bucketRecent)), 0, math.MaxInt64, func(sec int64, _ uint32, _, v []byte) error {
+			entries, err := decodeRecent(v)
+			if err != nil {
+				return nil //nolint:nilerr // 읽을 수 없는 값 하나 때문에 열기를 막지 않는다. 정리할 때 드러난다
+			}
+			for _, e := range entries {
+				recentDays[e.series] = sec / daySeconds // 시각순이라 마지막 것이 남는다
+			}
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+		return tx.Bucket([]byte(bucketSeries)).ForEach(func(k, v []byte) error {
+			id, rec, err := parseSeries(k, v)
+			if err != nil {
+				return err
+			}
+			last := rec.LastDay
+			if last == 0 {
+				last = day
+			}
+			if last = max(last, recentDays[id]); last != rec.LastDay {
+				rec.LastDay = last
+				old[id] = rec
+			}
+			return nil
+		})
+	})
+	if err != nil || ready && len(old) == 0 {
+		return err
+	}
+	return b.db.Update(func(tx *bbolt.Tx) error {
+		if _, err := tx.CreateBucketIfNotExists([]byte(bucketRollup)); err != nil {
+			return fmt.Errorf("create bucket %s: %w", bucketRollup, err)
+		}
+		for _, id := range slices.Sorted(maps.Keys(old)) {
+			if err := putSeries(tx.Bucket([]byte(bucketSeries)), id, old[id]); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+func parseSeries(k, v []byte) (uint32, seriesRecord, error) {
+	var rec seriesRecord
+	id, err := parseID(k)
+	if err != nil {
+		return 0, rec, err
+	}
+	if err := json.Unmarshal(v, &rec); err != nil {
+		return 0, rec, fmt.Errorf("%w: series %d: %w", errCorrupt, id, err)
+	}
+	return id, rec, nil
+}
+
+func putSeries(bucket *bbolt.Bucket, id uint32, rec seriesRecord) error {
+	value, err := json.Marshal(rec)
+	if err != nil {
+		return fmt.Errorf("encode series: %w", err)
+	}
+	if err := bucket.Put(idBytes(id), value); err != nil {
+		return fmt.Errorf("put series: %w", err)
+	}
+	return nil
+}
+
 func createFormat(tx *bbolt.Tx) error {
-	for _, name := range []string{bucketMeta, bucketHost, bucketSeries, bucketRecent, bucketChunk} {
+	for _, name := range []string{bucketMeta, bucketHost, bucketSeries, bucketRecent, bucketChunk, bucketRollup} {
 		if _, err := tx.CreateBucket([]byte(name)); err != nil {
 			return fmt.Errorf("create bucket %s: %w", name, err)
 		}
@@ -125,7 +238,7 @@ func checkFormat(tx *bbolt.Tx) error {
 }
 
 func (b *Bolt) reloadNames() error {
-	names := nameTable{hosts: map[string]uint32{}, series: map[SeriesKey]uint32{}}
+	names := nameTable{hosts: map[string]uint32{}, series: map[SeriesKey]seriesInfo{}}
 	err := b.db.View(func(tx *bbolt.Tx) error {
 		hostNames := map[uint32]string{}
 		err := tx.Bucket([]byte(bucketHost)).ForEach(func(k, v []byte) error {
@@ -141,19 +254,15 @@ func (b *Bolt) reloadNames() error {
 			return err
 		}
 		return tx.Bucket([]byte(bucketSeries)).ForEach(func(k, v []byte) error {
-			id, err := parseID(k)
+			id, rec, err := parseSeries(k, v)
 			if err != nil {
 				return err
-			}
-			var rec seriesRecord
-			if err := json.Unmarshal(v, &rec); err != nil {
-				return fmt.Errorf("%w: series %d: %w", errCorrupt, id, err)
 			}
 			host, ok := hostNames[rec.HostID]
 			if !ok {
 				return fmt.Errorf("%w: series %d refers to unknown host", errCorrupt, id)
 			}
-			names.series[SeriesKey{host, rec.Metric, rec.Label}] = id
+			names.series[SeriesKey{host, rec.Metric, rec.Label}] = seriesInfo{id, rec.LastDay}
 			return nil
 		})
 	})
@@ -163,6 +272,19 @@ func (b *Bolt) reloadNames() error {
 	b.mu.Lock()
 	b.names = names
 	b.mu.Unlock()
+	return nil
+}
+
+// refreshNames는 writeMu를 잡고 부른다. 커밋 결과가 불확실했으면 파일을
+// 기준으로 이름표를 다시 읽는다.
+func (b *Bolt) refreshNames() error {
+	if !b.stale {
+		return nil
+	}
+	if err := b.reloadNames(); err != nil {
+		return err
+	}
+	b.stale = false
 	return nil
 }
 
@@ -183,11 +305,8 @@ func (b *Bolt) Append(ctx context.Context, batches []Batch) (AppendResult, error
 
 	b.writeMu.Lock()
 	defer b.writeMu.Unlock()
-	if b.stale {
-		if err := b.reloadNames(); err != nil {
-			return AppendResult{}, err
-		}
-		b.stale = false
+	if err := b.refreshNames(); err != nil {
+		return AppendResult{}, err
 	}
 
 	var a *appender
@@ -210,6 +329,7 @@ func (b *Bolt) Append(ctx context.Context, batches []Batch) (AppendResult, error
 	b.mu.Lock()
 	maps.Copy(b.names.hosts, a.newHosts)
 	maps.Copy(b.names.series, a.newSeries)
+	maps.Copy(b.names.series, a.touched)
 	b.mu.Unlock()
 	return AppendResult{Dropped: a.dropped}, nil
 }
@@ -220,9 +340,10 @@ type appender struct {
 	names                 nameTable
 	hosts, series, recent *bbolt.Bucket
 	newHosts              map[string]uint32
-	newSeries             map[SeriesKey]uint32
-	perHost               map[string]int // 호스트별 시계열 수. 새 시계열이 생길 때만 센다
-	dropped               map[string]int // 호스트별
+	newSeries             map[SeriesKey]seriesInfo
+	touched               map[SeriesKey]seriesInfo // last_day를 바꾼 기존 시계열
+	perHost               map[string]int           // 호스트별 시계열 수. 새 시계열이 생길 때만 센다
+	dropped               map[string]int           // 호스트별
 }
 
 func (b *Bolt) newAppender(tx *bbolt.Tx) *appender {
@@ -232,7 +353,8 @@ func (b *Bolt) newAppender(tx *bbolt.Tx) *appender {
 		series:    tx.Bucket([]byte(bucketSeries)),
 		recent:    tx.Bucket([]byte(bucketRecent)),
 		newHosts:  map[string]uint32{},
-		newSeries: map[SeriesKey]uint32{},
+		newSeries: map[SeriesKey]seriesInfo{},
+		touched:   map[SeriesKey]seriesInfo{},
 		dropped:   map[string]int{},
 	}
 	// 키가 늘어나는 순서로만 들어오므로 페이지를 꽉 채운다.
@@ -242,13 +364,14 @@ func (b *Bolt) newAppender(tx *bbolt.Tx) *appender {
 
 func (a *appender) add(batch Batch) error {
 	values := make(map[uint32]float64, len(batch.Samples))
+	day := batch.At.Unix() / daySeconds
 	for _, s := range batch.Samples {
 		// UTF-8이 아닌 이름은 JSON으로 저장하면 바뀌어 다시 찾을 수 없다.
 		if math.IsNaN(s.Value) || math.IsInf(s.Value, 0) || !utf8.ValidString(s.Metric) || !utf8.ValidString(s.Label) {
 			a.dropped[batch.Host]++
 			continue
 		}
-		id, ok, err := a.seriesID(SeriesKey{batch.Host, s.Metric, s.Label})
+		id, ok, err := a.seriesID(SeriesKey{batch.Host, s.Metric, s.Label}, day)
 		if err != nil {
 			return err
 		}
@@ -296,13 +419,35 @@ func (a *appender) hostID(name string) (uint32, error) {
 	return id, nil
 }
 
-// seriesID의 ok는 시계열 상한 때문에 새로 만들 수 없으면 false다.
-func (a *appender) seriesID(key SeriesKey) (id uint32, ok bool, err error) {
-	if id, ok := a.names.series[key]; ok {
-		return id, true, nil
+// find는 이 트랜잭션에서 바꾼 것을 먼저 본다. changed는 그 시계열의 바뀐 값을
+// 담을 표다.
+func (a *appender) find(key SeriesKey) (info seriesInfo, changed map[SeriesKey]seriesInfo, ok bool) {
+	if info, ok := a.newSeries[key]; ok {
+		return info, a.newSeries, true
 	}
-	if id, ok := a.newSeries[key]; ok {
-		return id, true, nil
+	if info, ok := a.touched[key]; ok {
+		return info, a.touched, true
+	}
+	info, ok = a.names.series[key]
+	return info, a.touched, ok
+}
+
+// seriesID는 시계열의 ID를 찾거나 만들고, 날이 바뀌었으면 마지막 날을 적는다.
+// ok는 시계열 상한 때문에 새로 만들 수 없으면 false다.
+func (a *appender) seriesID(key SeriesKey, day int64) (id uint32, ok bool, err error) {
+	if info, changed, ok := a.find(key); ok {
+		if day > info.lastDay {
+			info.lastDay = day
+			hostID, err := a.hostID(key.Host)
+			if err != nil {
+				return 0, false, err
+			}
+			if err := putSeries(a.series, info.id, seriesRecord{HostID: hostID, Metric: key.Metric, Label: key.Label, LastDay: day}); err != nil {
+				return 0, false, err
+			}
+			changed[key] = info
+		}
+		return info.id, true, nil
 	}
 	if a.perHost == nil {
 		a.perHost = map[string]int{}
@@ -321,14 +466,10 @@ func (a *appender) seriesID(key SeriesKey) (id uint32, ok bool, err error) {
 	if err != nil {
 		return 0, false, err
 	}
-	record, err := json.Marshal(seriesRecord{HostID: hostID, Metric: key.Metric, Label: key.Label})
-	if err != nil {
-		return 0, false, fmt.Errorf("encode series: %w", err)
+	if err := putSeries(a.series, id, seriesRecord{HostID: hostID, Metric: key.Metric, Label: key.Label, LastDay: day}); err != nil {
+		return 0, false, err
 	}
-	if err := a.series.Put(idBytes(id), record); err != nil {
-		return 0, false, fmt.Errorf("put series: %w", err)
-	}
-	a.newSeries[key] = id
+	a.newSeries[key] = seriesInfo{id, day}
 	a.perHost[key.Host]++
 	return id, true, nil
 }
@@ -368,8 +509,8 @@ func (b *Bolt) Series(ctx context.Context, host string) ([]SeriesKey, error) {
 func (b *Bolt) lookup(key SeriesKey) (series, host uint32, ok bool) {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
-	series, ok = b.names.series[key]
-	return series, b.names.hosts[key.Host], ok
+	info, ok := b.names.series[key]
+	return info.id, b.names.hosts[key.Host], ok
 }
 
 // Stats는 Store를 구현한다.

@@ -13,7 +13,9 @@ collector:
   host: "" # 비우면 운영체제의 호스트 이름. 바꾸면 새 시계열이 된다
 storage:
   path: data/pulse.db # 상대 경로는 실행 폴더 기준
-  retention: 168h # 24h ~ 336h. 지난 데이터는 삭제되며 복구할 수 없다
+  retention: 168h # 원본. 24h ~ 336h. 지난 데이터는 삭제되며 복구할 수 없다
+  # 1시간마다의 평균·최소·최대. storage.retention ~ 8784h(366일). 줄이면 지난 요약이 삭제된다
+  rollup_retention: 2160h
 ingest:
   # 다른 서버의 에이전트(pulse-agent)가 보내는 값을 받는다. 비우면 받지 않는다.
   # IP:포트. 루프백이 아니면 아래 인증서가 필요하다. 토큰은 PULSE_AGENT_TOKEN.

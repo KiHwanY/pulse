@@ -84,8 +84,14 @@ func TestQueryDefaultsAndAutoStep(t *testing.T) {
 		{"default hour", "", now.Add(-time.Hour), now, 10 * time.Second},
 		{"24 hours", "&from=2026-01-09T05:00:30Z", now.Add(-24 * time.Hour), now, 2 * time.Minute},
 		{"7 days", "&from=2026-01-03T05:00:30Z", now.Add(-7 * 24 * time.Hour), now, 10 * time.Minute},
+		{"7 days and the margin", "&from=2026-01-03T03:00:30Z", now.Add(-7*24*time.Hour - 2*time.Hour), now, 10 * time.Minute},
+		{"raw is expired", "&from=2026-01-03T03:00:29Z", now.Add(-7*24*time.Hour - 2*time.Hour - time.Second), now, time.Hour},
+		{"30 days", "&from=2025-12-11T05:00:30Z", now.Add(-30 * 24 * time.Hour), now, time.Hour},
+		{"90 days", "&from=2025-10-12T05:00:30Z", now.Add(-90 * 24 * time.Hour), now, 2 * time.Hour},
+		{"366 days", "&from=2025-01-09T05:00:30Z", now.Add(-366 * 24 * time.Hour), now, 12 * time.Hour},
+		{"whole hours", "&step=5h", now.Add(-time.Hour), now, 5 * time.Hour},
 		{"explicit step", "&step=1m", now.Add(-time.Hour), now, time.Minute},
-		{"from follows to", "&to=2026-01-01T01:00:00Z", time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC), time.Date(2026, 1, 1, 1, 0, 0, 0, time.UTC), 10 * time.Second},
+		{"from follows to", "&to=2026-01-01T01:00:00Z", time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC), time.Date(2026, 1, 1, 1, 0, 0, 0, time.UTC), time.Hour},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -106,7 +112,7 @@ func TestAutoStepStaysWithinLimits(t *testing.T) {
 	to := apiNow()
 	for _, interval := range []time.Duration{5, 6, 10, 12, 15, 20, 30, 60} {
 		interval *= time.Second
-		for hours := 1; hours <= 168; hours++ {
+		for hours := 1; hours <= 366*24; hours += 1 + hours/200 {
 			from := to.Add(-time.Duration(hours) * time.Hour)
 			step := autoStep(from, to, interval)
 			if n := countPoints(from, to, step); step < interval || n > autoStepPoints {
@@ -126,10 +132,11 @@ func TestAPIRejectsBadParameters(t *testing.T) {
 		{"bad to", "query?metric=m&to=" + secret, "to"},
 		{"from after to", "query?metric=m&from=2026-01-02T00:00:00Z&to=2026-01-01T00:00:00Z", "from"},
 		{"from equals to", "query?metric=m&from=2026-01-01T00:00:00Z&to=2026-01-01T00:00:00Z", "from"},
-		{"too long", "query?metric=m&from=2026-01-01T00:00:00Z&to=2026-01-08T00:00:01Z", "from"},
+		{"too long", "query?metric=m&from=2025-01-01T00:00:00Z&to=2026-01-02T00:00:01Z", "from"},
 		{"step below interval", "query?metric=m&step=1s", "step"},
 		{"step fraction", "query?metric=m&step=10500ms", "step"},
 		{"step above a day", "query?metric=m&step=25h", "step"},
+		{"step not whole hours", "query?metric=m&step=90m", "step"},
 		{"step garbage", "query?metric=m&step=" + secret, "step"},
 		{"too many points", "query?metric=m&from=2026-01-01T00:00:00Z&to=2026-01-08T00:00:00Z&step=10s", "step"},
 		{"2001 points", "query?metric=m&from=2026-01-01T00:00:00Z&to=2026-01-02T09:21:00Z&step=1m", "step"},

@@ -99,7 +99,7 @@ func TestLoadPrecedence(t *testing.T) {
 func ptr(s string) *string { return &s }
 
 func TestLoadCollectorAndStorage(t *testing.T) {
-	yaml := "collector:\n  interval: 1m\n  host: from-yaml\nstorage:\n  path: a.db\n  retention: 24h\n"
+	yaml := "collector:\n  interval: 1m\n  host: from-yaml\nstorage:\n  path: a.db\n  retention: 24h\n  rollup_retention: 24h\n"
 	tests := []struct {
 		name string
 		yaml string
@@ -107,11 +107,12 @@ func TestLoadCollectorAndStorage(t *testing.T) {
 		coll CollectorConfig
 		stor StorageConfig
 	}{
-		{"defaults", "", nil, CollectorConfig{10 * time.Second, ""}, StorageConfig{"data/pulse.db", 168 * time.Hour}},
-		{"yaml", yaml, nil, CollectorConfig{time.Minute, "from-yaml"}, StorageConfig{"a.db", 24 * time.Hour}},
+		{"defaults", "", nil, CollectorConfig{10 * time.Second, ""}, StorageConfig{"data/pulse.db", 168 * time.Hour, 2160 * time.Hour}},
+		{"yaml", yaml, nil, CollectorConfig{time.Minute, "from-yaml"}, StorageConfig{"a.db", 24 * time.Hour, 24 * time.Hour}},
 		{"env", yaml, map[string]string{
 			setting.EnvCollectInterval: "5s", setting.EnvHostName: "web-1", envStoragePath: "b.db", envStorageRetention: "336h",
-		}, CollectorConfig{5 * time.Second, "web-1"}, StorageConfig{"b.db", 336 * time.Hour}},
+			envRollupRetention: "8784h",
+		}, CollectorConfig{5 * time.Second, "web-1"}, StorageConfig{"b.db", 336 * time.Hour, 8784 * time.Hour}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -164,6 +165,10 @@ func TestLoadRejectsInvalidValues(t *testing.T) {
 		{"storage nul", envStoragePath, "a\x00b", "storage.path"},
 		{"retention too short", envStorageRetention, "23h", "storage.retention"},
 		{"retention too long", envStorageRetention, "337h", "storage.retention"},
+		{"rollup shorter than raw", envRollupRetention, "167h", "storage.rollup_retention"},
+		{"rollup too long", envRollupRetention, "8785h", "storage.rollup_retention"},
+		{"rollup fraction", envRollupRetention, "2160h30m", "storage.rollup_retention"},
+		{"rollup garbage", envRollupRetention, "90d", "storage.rollup_retention"},
 		{"retention fraction", envStorageRetention, "24h30m", "storage.retention"},
 		{"bot token with slash", envTelegramBotToken, "1:a/b", "telegram.bot_token"},
 		{"chat id zero", envTelegramChatID, "0", "telegram.chat_id"},

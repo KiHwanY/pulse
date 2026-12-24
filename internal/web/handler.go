@@ -47,13 +47,15 @@ func (d StatusData) host(name string) (hosts.Status, error) {
 
 // Deps는 핸들러가 쓰는 의존성이다. 모든 항목이 필수다.
 type Deps struct {
-	Logger   *slog.Logger
-	Static   fs.FS            // /static/ 으로 제공할 파일
-	Location *time.Location   // 화면 표시 타임존
-	Now      func() time.Time // 현재 시각
-	Store    Store
-	Status   func() StatusData
-	Done     <-chan struct{} // 닫히면 실시간 연결을 끝낸다
+	Logger          *slog.Logger
+	Static          fs.FS            // /static/ 으로 제공할 파일
+	Location        *time.Location   // 화면 표시 타임존
+	Now             func() time.Time // 현재 시각
+	Store           Store
+	Retention       time.Duration // 원본 보존 기간. 이보다 앞은 1시간 요약만 있다
+	RollupRetention time.Duration // 요약 보존 기간. 이보다 긴 기간은 화면에 내놓지 않는다
+	Status          func() StatusData
+	Done            <-chan struct{} // 닫히면 실시간 연결을 끝낸다
 }
 
 type handler struct {
@@ -67,7 +69,7 @@ type handler struct {
 // 시점부터 센다.
 func NewHandler(d Deps) (http.Handler, error) {
 	if d.Logger == nil || d.Static == nil || d.Location == nil || d.Now == nil ||
-		d.Store == nil || d.Status == nil || d.Done == nil {
+		d.Store == nil || d.Status == nil || d.Done == nil || d.Retention <= 0 || d.RollupRetention <= 0 {
 		return nil, errors.New("web: all dependencies are required")
 	}
 	h := &handler{

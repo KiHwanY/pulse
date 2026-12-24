@@ -383,6 +383,7 @@ func TestDashboardSelection(t *testing.T) {
 		{"defaults", "/", busy, "1시간", []string{"/", "wlan0"}, "3600"},
 		{"no batch yet", "/", emptyStatus(), "1시간", []string{"/", "eth0"}, "3600"},
 		{"everything chosen", "/?range=7d&disk=%2Fdata&net=eth0", busy, "7일", []string{"/data", "eth0"}, "604800"},
+		{"90 days", "/?range=90d", busy, "90일", []string{"/", "wlan0"}, "7776000"},
 		{"unknown choices", "/?range=24h&disk=/none&net=none", busy, "24시간", []string{"/", "wlan0"}, "86400"},
 		{"not a percentage series", "/?disk=/hidden", busy, "1시간", []string{"/", "wlan0"}, "3600"},
 	}
@@ -415,6 +416,33 @@ func TestDashboardSelection(t *testing.T) {
 				t.Errorf("%d charts, want 4", n)
 			}
 		})
+	}
+}
+
+func TestDashboardHidesRangesBeyondRetention(t *testing.T) {
+	for _, tt := range []struct {
+		days int
+		want []string
+	}{
+		{1, []string{"1h", "24h", "7d"}},
+		{29, []string{"1h", "24h", "7d"}},
+		{30, []string{"1h", "24h", "7d", "30d"}},
+		{90, []string{"1h", "24h", "7d", "30d", "90d"}},
+	} {
+		d := testDeps(t)
+		d.RollupRetention = time.Duration(tt.days) * 24 * time.Hour
+		h, err := NewHandler(d)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, body := serveRequest(t, h, "GET", "/")
+		var got []string
+		for _, m := range regexp.MustCompile(`href="/\?range=([^"]*)"`).FindAllStringSubmatch(body, -1) {
+			got = append(got, m[1])
+		}
+		if strings.Join(got, " ") != strings.Join(tt.want, " ") {
+			t.Errorf("%d days: ranges = %v, want %v", tt.days, got, tt.want)
+		}
 	}
 }
 

@@ -14,28 +14,38 @@ import (
 //	series  시계열 ID                    → JSON seriesRecord
 //	recent  시각 8B + 호스트 ID 4B       → (시계열 ID 4B + float64 8B) × N
 //	chunk   블록 시작 8B + 시계열 ID 4B  → (블록 안의 초 2B + float64 8B) × N
+//	rollup  블록 시작 8B + 호스트 ID 4B  → (시계열 ID 4B + 개수 2B + 합·최소·최대 8B씩) × N
 //	alert   state                        → JSON. 처음 쓸 때 만들며 없어도 된다
+//
+// rollup과 series의 last_day는 나중에 더해졌다. 없는 파일도 열 때 채우므로
+// 버전은 그대로이고, 이전 버전의 프로그램도 이 파일을 열 수 있다.
 const (
 	formatVersion = 1
 	blockSeconds  = 3600
+	daySeconds    = 86400
 
 	bucketMeta   = "meta"
 	bucketHost   = "host"
 	bucketSeries = "series"
 	bucketRecent = "recent"
 	bucketChunk  = "chunk"
+	bucketRollup = "rollup"
 	bucketAlert  = "alert"
 	keyVersion   = "format_version"
 	keyState     = "state"
 
 	recentEntrySize = 12
 	chunkEntrySize  = 10
+	rollupEntrySize = 30
 )
 
 type seriesRecord struct {
 	HostID uint32 `json:"host_id"`
 	Metric string `json:"metric"`
 	Label  string `json:"label"`
+	// 마지막으로 값이 온 날(1970년부터 센 UTC 날짜). 오래 쓰지 않은 이름을 지울
+	// 때 쓴다. 0은 이전 버전이 만든 기록이다.
+	LastDay int64 `json:"last_day,omitempty"`
 }
 
 // entry는 recent 값 안의 샘플 하나다.
