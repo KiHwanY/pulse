@@ -3,7 +3,7 @@ package config
 import (
 	"encoding/json"
 	"fmt"
-	"log/slog"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -13,9 +13,12 @@ import (
 
 	"github.com/KiHwanY/pulse/internal/alert"
 	"github.com/KiHwanY/pulse/internal/collector"
+	"github.com/KiHwanY/pulse/internal/setting"
 )
 
-func envFrom(values map[string]string) LookupEnv {
+const testToken = "test-secret-123"
+
+func envFrom(values map[string]string) setting.LookupEnv {
 	return func(key string) (string, bool) {
 		value, ok := values[key]
 		return value, ok
@@ -65,11 +68,11 @@ func TestLoadPrecedence(t *testing.T) {
 		{"empty section", ptr("server:\n"), nil, defaults},
 		{"yaml overrides defaults", ptr(fullYAML), nil, fromYAML},
 		{"env overrides yaml", ptr(fullYAML), map[string]string{
-			envListen: "[::1]:7000", envShutdownTimeout: "1s", envLogLevel: "debug",
-			envLogFormat: "text", envTimezone: "America/New_York",
+			envListen: "[::1]:7000", envShutdownTimeout: "1s", setting.EnvLogLevel: "debug",
+			setting.EnvLogFormat: "text", envTimezone: "America/New_York",
 		}, want{"[::1]:7000", time.Second, "debug", "text", "America/New_York"}},
 		{"empty env is ignored", ptr(fullYAML), map[string]string{
-			envListen: "", envShutdownTimeout: "", envLogLevel: "", envLogFormat: "", envTimezone: "",
+			envListen: "", envShutdownTimeout: "", setting.EnvLogLevel: "", setting.EnvLogFormat: "", envTimezone: "",
 		}, fromYAML},
 	}
 	for _, tt := range tests {
@@ -107,7 +110,7 @@ func TestLoadCollectorAndStorage(t *testing.T) {
 		{"defaults", "", nil, CollectorConfig{10 * time.Second, ""}, StorageConfig{"data/pulse.db", 168 * time.Hour}},
 		{"yaml", yaml, nil, CollectorConfig{time.Minute, "from-yaml"}, StorageConfig{"a.db", 24 * time.Hour}},
 		{"env", yaml, map[string]string{
-			envCollectInterval: "5s", envHostName: "web-1", envStoragePath: "b.db", envStorageRetention: "336h",
+			setting.EnvCollectInterval: "5s", setting.EnvHostName: "web-1", envStoragePath: "b.db", envStorageRetention: "336h",
 		}, CollectorConfig{5 * time.Second, "web-1"}, StorageConfig{"b.db", 336 * time.Hour}},
 	}
 	for _, tt := range tests {
@@ -124,7 +127,7 @@ func TestLoadCollectorAndStorage(t *testing.T) {
 }
 
 func TestLoadSecretsFromEnv(t *testing.T) {
-	cfg, err := Load("", envFrom(map[string]string{envTelegramBotToken: "bot", envAgentToken: "agent"}))
+	cfg, err := Load("", envFrom(map[string]string{envTelegramBotToken: "bot", setting.EnvAgentToken: "agent"}))
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
@@ -147,16 +150,16 @@ func TestLoadRejectsInvalidValues(t *testing.T) {
 		{"timeout too short", envShutdownTimeout, "999ms", "server.shutdown_timeout"},
 		{"timeout too long", envShutdownTimeout, "61s", "server.shutdown_timeout"},
 		{"timeout without unit", envShutdownTimeout, "10", "server.shutdown_timeout"},
-		{"log level", envLogLevel, "verbose", "log.level"},
-		{"log format", envLogFormat, "xml", "log.format"},
+		{"log level", setting.EnvLogLevel, "verbose", "log.level"},
+		{"log format", setting.EnvLogFormat, "xml", "log.format"},
 		{"timezone", envTimezone, "Asia/Nowhere", "display.timezone"},
 		{"local timezone", envTimezone, "Local", "display.timezone"},
-		{"interval too short", envCollectInterval, "4s", "collector.interval"},
-		{"interval too long", envCollectInterval, "2m", "collector.interval"},
-		{"interval not a divisor", envCollectInterval, "7s", "collector.interval"},
-		{"interval fraction", envCollectInterval, "7500ms", "collector.interval"},
-		{"host with space", envHostName, "web 1", "collector.host"},
-		{"host too long", envHostName, strings.Repeat("a", 65), "collector.host"},
+		{"interval too short", setting.EnvCollectInterval, "4s", "collector.interval"},
+		{"interval too long", setting.EnvCollectInterval, "2m", "collector.interval"},
+		{"interval not a divisor", setting.EnvCollectInterval, "7s", "collector.interval"},
+		{"interval fraction", setting.EnvCollectInterval, "7500ms", "collector.interval"},
+		{"host with space", setting.EnvHostName, "web 1", "collector.host"},
+		{"host too long", setting.EnvHostName, strings.Repeat("a", 65), "collector.host"},
 		{"storage folder", envStoragePath, "data/", "storage.path"},
 		{"storage nul", envStoragePath, "a\x00b", "storage.path"},
 		{"retention too short", envStorageRetention, "23h", "storage.retention"},
@@ -189,8 +192,8 @@ func TestLoadRejectsInvalidValues(t *testing.T) {
 
 func TestLoadReportsAllErrorsWithoutValues(t *testing.T) {
 	_, err := Load("", envFrom(map[string]string{
-		envListen: testToken, envShutdownTimeout: testToken, envLogLevel: testToken,
-		envLogFormat: testToken, envTimezone: testToken,
+		envListen: testToken, envShutdownTimeout: testToken, setting.EnvLogLevel: testToken,
+		setting.EnvLogFormat: testToken, envTimezone: testToken,
 	}))
 	if err == nil {
 		t.Fatal("Load succeeded, want an error")
@@ -241,7 +244,7 @@ func TestLoadRejectsBadYAMLWithoutLeakingValues(t *testing.T) {
 func TestLoadRules(t *testing.T) {
 	full := `alerts:
   rules:
-    - {name: a, metric: disk.used_percent, label: /data, when: below, threshold: 5.5, for: 1m, cooldown: 2h}
+    - {name: a, metric: disk.used_percent, host: db-1, label: /data, when: below, threshold: 5.5, for: 1m, cooldown: 2h}
     - {name: b, metric: net.rx_bytes_per_second, threshold: 1e6}
 `
 	for yaml, want := range map[string][]alert.Rule{
@@ -250,7 +253,7 @@ func TestLoadRules(t *testing.T) {
 		"alerts:\n  rules:\n":    alert.DefaultRules(),
 		"alerts:\n  rules: []\n": {},
 		full: {
-			{Name: "a", Metric: collector.MetricDiskPercent, Label: "/data", When: alert.Below, Threshold: 5.5, For: time.Minute, Cooldown: 2 * time.Hour},
+			{Name: "a", Host: "db-1", Metric: collector.MetricDiskPercent, Label: "/data", When: alert.Below, Threshold: 5.5, For: time.Minute, Cooldown: 2 * time.Hour},
 			{Name: "b", Metric: collector.MetricNetReceive, When: alert.Above, Threshold: 1e6, For: alert.DefaultFor, Cooldown: alert.DefaultCooldown},
 		},
 	} {
@@ -300,6 +303,77 @@ func TestLoadRejectsInvalidRules(t *testing.T) {
 	}
 }
 
+func TestLoadIngest(t *testing.T) {
+	const token = "test-secret-agent-token-0123456789ab"
+	names := func(n int) string {
+		var list []string
+		for i := range n {
+			list = append(list, fmt.Sprintf("h%d", i))
+		}
+		return "[" + strings.Join(list, ", ") + "]"
+	}
+	tests := []struct {
+		name, yaml string
+		env        map[string]string // PULSE_AGENT_TOKEN은 따로 적지 않으면 token이다
+		wantText   string            // 비어 있으면 성공
+	}{
+		{"off ignores a short token", "", map[string]string{setting.EnvAgentToken: "short"}, ""},
+		{"loopback", "listen: 127.0.0.1:8081, hosts: [web-1]", nil, ""},
+		{"ipv6 loopback", "listen: '[::1]:8081', hosts: [web-1]", nil, ""},
+		{"most hosts", "listen: 127.0.0.1:8081, hosts: " + names(15), nil, ""},
+		{"public with certificate", "listen: 0.0.0.0:8081, hosts: [web-1], tls_cert: SECRET-a, tls_key: SECRET-b", nil, ""},
+		{"address from env", "hosts: [web-1]", map[string]string{envIngestListen: "127.0.0.1:8081"}, ""},
+		{"free ports", "listen: 127.0.0.1:0, hosts: [web-1]", map[string]string{envListen: "127.0.0.1:0"}, ""},
+
+		{"public without certificate", "listen: 0.0.0.0:8081, hosts: [web-1]", nil, "ingest.listen"},
+		{"mapped public address", "listen: '[::ffff:192.0.2.1]:8081', hosts: [web-1]", nil, "ingest.listen"},
+		{"host name", "listen: SECRET.example:8081, hosts: [web-1]", nil, "ingest.listen"},
+		{"no address", "listen: ':8081', hosts: [web-1]", nil, "ingest.listen"},
+		{"port of the dashboard", "listen: 127.0.0.1:8080, hosts: [web-1]", nil, "ingest.listen"},
+		{"certificate only", "listen: 127.0.0.1:8081, hosts: [web-1], tls_cert: SECRET", nil, "ingest.tls_cert"},
+		{"key only from env", "listen: 127.0.0.1:8081, hosts: [web-1]", map[string]string{envIngestTLSKey: "SECRET"}, "ingest.tls_key"},
+		{"no hosts", "listen: 127.0.0.1:8081", nil, "ingest.hosts"},
+		{"too many hosts", "listen: 127.0.0.1:8081, hosts: " + names(16), nil, "ingest.hosts"},
+		{"bad host", "listen: 127.0.0.1:8081, hosts: [web-1, SECRET/x]", nil, "ingest.hosts[1]"},
+		{"same host twice", "listen: 127.0.0.1:8081, hosts: [SECRET, SECRET]", nil, "ingest.hosts[1]"},
+		{"hosts without address", "hosts: [SECRET]", nil, "ingest.hosts"},
+		{"no token", "listen: 127.0.0.1:8081, hosts: [web-1]", map[string]string{setting.EnvAgentToken: ""}, setting.EnvAgentToken},
+		{"short token", "listen: 127.0.0.1:8081, hosts: [web-1]", map[string]string{setting.EnvAgentToken: token[:24] + "SECRET1"}, setting.EnvAgentToken},
+		{"unknown key", "tls: SECRET", nil, `unknown key "tls"`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			env := map[string]string{setting.EnvAgentToken: token}
+			maps.Copy(env, tt.env)
+			_, err := Load(writeConfig(t, "ingest: {"+tt.yaml+"}\n"), envFrom(env))
+			if tt.wantText == "" {
+				if err != nil {
+					t.Error(err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tt.wantText) || strings.Contains(err.Error(), "SECRET") {
+				t.Errorf("error = %v, want it to name %s without the value", err, tt.wantText)
+			}
+		})
+	}
+}
+
+func TestValidateHosts(t *testing.T) {
+	cfg := Config{
+		Ingest: IngestConfig{Hosts: []string{"web-1", "web-2"}},
+		Alerts: AlertsConfig{Rules: []alert.Rule{{}, {Host: "main"}, {Host: "web-2"}}},
+	}
+	if err := cfg.ValidateHosts("main"); err != nil {
+		t.Error(err)
+	}
+	err := cfg.ValidateHosts("web-1") // main은 이제 모르는 이름이다
+	if err == nil || !strings.Contains(err.Error(), "ingest.hosts[0]") || !strings.Contains(err.Error(), "alerts.rules[1].host") ||
+		strings.Contains(err.Error(), "web-1") || strings.Contains(err.Error(), "main") {
+		t.Errorf("error = %v", err)
+	}
+}
+
 func TestTelegramConfig(t *testing.T) {
 	for _, id := range []string{"1001", "-1001234567890", "@my_channel"} {
 		cfg, err := Load("", envFrom(map[string]string{envTelegramChatID: id, envTelegramAPIURL: "http://[::1]:18090"}))
@@ -319,7 +393,7 @@ func TestResolvePath(t *testing.T) {
 	t.Chdir(t.TempDir())
 	env := envFrom(map[string]string{envConfig: "from-env.yaml"})
 
-	check := func(name, flag string, lookup LookupEnv, want string) {
+	check := func(name, flag string, lookup setting.LookupEnv, want string) {
 		t.Helper()
 		got, err := ResolvePath(flag, lookup)
 		if err != nil || got != want {
@@ -356,15 +430,5 @@ func TestExampleFileMatchesDefaults(t *testing.T) {
 	}
 	if string(a) != string(b) {
 		t.Errorf("example = %s\ndefaults = %s", a, b)
-	}
-}
-
-func TestSlogLevel(t *testing.T) {
-	for level, want := range map[string]slog.Level{
-		"debug": slog.LevelDebug, "info": slog.LevelInfo, "warn": slog.LevelWarn, "error": slog.LevelError,
-	} {
-		if got := (LogConfig{Level: level}).SlogLevel(); got != want {
-			t.Errorf("SlogLevel(%s) = %v, want %v", level, got, want)
-		}
 	}
 }

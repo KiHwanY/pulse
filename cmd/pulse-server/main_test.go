@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -18,12 +20,18 @@ import (
 	"testing"
 	"time"
 
-	"github.com/KiHwanY/pulse/internal/config"
+	"github.com/KiHwanY/pulse/internal/agent"
+	"github.com/KiHwanY/pulse/internal/metric"
+	"github.com/KiHwanY/pulse/internal/report"
+	"github.com/KiHwanY/pulse/internal/setting"
 )
 
-const testToken = "test-secret-123"
+const (
+	testToken  = "test-secret-123"
+	agentToken = "test-secret-agent-token-0123456789ab"
+)
 
-func envFrom(values map[string]string) config.LookupEnv {
+func envFrom(values map[string]string) setting.LookupEnv {
 	return func(key string) (string, bool) {
 		value, ok := values[key]
 		return value, ok
@@ -44,13 +52,14 @@ func TestRunExitCodes(t *testing.T) {
 		}
 	})
 
-	tests := []struct {
+	type testCase struct {
 		name     string
 		args     []string
 		env      map[string]string
 		wantCode int
 		wantText string
-	}{
+	}
+	tests := []testCase{
 		{"help", []string{"-h"}, nil, exitOK, "-print-config"},
 		{"print config", []string{"-print-config"}, nil, exitOK, "127.0.0.1:8080"},
 		{"unknown flag", []string{"-nope"}, nil, exitConfig, "nope"},
@@ -61,6 +70,29 @@ func TestRunExitCodes(t *testing.T) {
 		{"storage is a folder", nil, map[string]string{"PULSE_STORAGE_PATH": "."}, exitError, "storage.path"},
 		{"port in use", nil, map[string]string{"PULSE_LISTEN": busy.Addr().String()}, exitError, "listen on"},
 	}
+	if err := os.WriteFile("ingest.yaml", []byte("ingest: {listen: '127.0.0.1:0', hosts: [web-1]}\nalerts: {rules: [{name: a, host: other, metric: cpu.usage_percent, threshold: 1}]}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile("ok.yaml", []byte("ingest: {hosts: [web-1]}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	withIngest := func(more map[string]string) map[string]string {
+		env := map[string]string{"PULSE_AGENT_TOKEN": agentToken, "PULSE_HOST_NAME": "main", "PULSE_STORAGE_PATH": "never/pulse.db"}
+		maps.Copy(env, more)
+		return env
+	}
+	tests = append(tests, []testCase{
+		{"unknown rule host", []string{"-config", "ingest.yaml"}, withIngest(nil), exitConfig, "alerts.rules[0].host"},
+		{"own name in the list", []string{"-config", "ingest.yaml"}, withIngest(map[string]string{"PULSE_HOST_NAME": "web-1"}), exitConfig, "ingest.hosts[0]"},
+		{
+			"certificate is missing", []string{"-config", "ok.yaml"},
+			withIngest(map[string]string{"PULSE_INGEST_LISTEN": "0.0.0.0:0", "PULSE_INGEST_TLS_CERT": "no-such-file", "PULSE_INGEST_TLS_KEY": "no-such-file"}), exitConfig, "ingest.tls_cert",
+		},
+		{
+			"ingest port in use", []string{"-config", "ok.yaml"},
+			withIngest(map[string]string{"PULSE_INGEST_LISTEN": busy.Addr().String(), "PULSE_LISTEN": "127.0.0.1:0", "PULSE_STORAGE_PATH": "data/pulse.db"}), exitError, "ingest.listen: listen on",
+		},
+	}...)
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			var stdout, stderr bytes.Buffer
@@ -75,7 +107,13 @@ func TestRunExitCodes(t *testing.T) {
 			if !strings.Contains(text, tt.wantText) {
 				t.Errorf("output %q does not contain %q", text, tt.wantText)
 			}
+			if strings.Contains(text, "no-such-file") {
+				t.Errorf("output shows a certificate path: %s", text)
+			}
 		})
+	}
+	if _, err := os.Stat("never"); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("a database was created before the configuration was checked: %v", err)
 	}
 }
 
@@ -128,6 +166,13 @@ func TestSecretsNeverAppearInOutput(t *testing.T) {
 // startServer는 서버를 실행하고 주소와 종료 함수를 반환한다.
 func startServer(t *testing.T, env map[string]string) (addr string, stop func() string) {
 	t.Helper()
+	addr, _, stop = startServers(t, env)
+	return addr, stop
+}
+
+// startServers는 수신 주소도 반환한다.
+func startServers(t *testing.T, env map[string]string) (addr, ingest string, stop func() string) {
+	t.Helper()
 	env["PULSE_LISTEN"], env["PULSE_LOG_FORMAT"] = "127.0.0.1:0", "json"
 	ctx, cancel := context.WithCancel(t.Context())
 	logs := &startWatcher{addr: make(chan string, 1)}
@@ -139,7 +184,7 @@ func startServer(t *testing.T, env map[string]string) (addr string, stop func() 
 		cancel()
 		t.Fatalf("server did not start: %v", err)
 	}
-	return addr, func() string {
+	return addr, logs.ingest, func() string {
 		cancel()
 		if err := <-done; err != nil {
 			t.Errorf("run: %v", err)
@@ -151,13 +196,19 @@ func startServer(t *testing.T, env map[string]string) (addr string, stop func() 
 // startWatcher는 시작 로그에서 주소를 꺼낸다.
 type startWatcher struct {
 	bytes.Buffer
-	addr chan string
+	addr   chan string
+	ingest string // addr을 받은 뒤에 읽는다
 }
 
 func (w *startWatcher) Write(p []byte) (int, error) {
 	var line struct{ Msg, Addr string }
-	if err := json.Unmarshal(p, &line); err == nil && line.Msg == "server started" {
-		w.addr <- line.Addr
+	if err := json.Unmarshal(p, &line); err == nil {
+		switch line.Msg {
+		case "accepting agent reports": // server started보다 먼저 나온다
+			w.ingest = line.Addr
+		case "server started":
+			w.addr <- line.Addr
+		}
 	}
 	return w.Buffer.Write(p)
 }
@@ -267,6 +318,102 @@ func TestShutdownEndsLiveConnections(t *testing.T) {
 	}
 }
 
+// TestReceivesFromAgent는 실제 에이전트와 서버를 함께 실행한다.
+func TestReceivesFromAgent(t *testing.T) {
+	t.Chdir(t.TempDir())
+	if err := os.WriteFile("pulse.yaml", []byte("ingest: {hosts: [web-1, web-2]}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	env := map[string]string{
+		"PULSE_COLLECT_INTERVAL": "5s", "PULSE_HOST_NAME": "main", "PULSE_LOG_LEVEL": "debug",
+		"PULSE_INGEST_LISTEN": "127.0.0.1:0", "PULSE_AGENT_TOKEN": agentToken,
+	}
+	addr, ingestAddr, stop := startServers(t, env)
+
+	cfg, err := agent.LoadConfig(envFrom(map[string]string{
+		"PULSE_SERVER_URL": "http://" + ingestAddr, "PULSE_AGENT_TOKEN": agentToken, "PULSE_HOST_NAME": "web-1", "PULSE_COLLECT_INTERVAL": "5s",
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, stopAgent := context.WithCancel(t.Context())
+	defer stopAgent()
+	agentDone := make(chan error, 1)
+	go func() { agentDone <- agent.Run(ctx, cfg, slog.New(slog.DiscardHandler)) }()
+
+	type point struct{ Avg []*float64 }
+	saved := func(addr, host string) (n int) {
+		var p point
+		getJSON(t, "http://"+addr+"/api/v1/query?metric=mem.used_percent&host="+host, &p)
+		for _, v := range p.Avg {
+			if v != nil {
+				n++
+			}
+		}
+		return n
+	}
+	series := func(addr, host string) int {
+		var got struct{ Series []any }
+		getJSON(t, "http://"+addr+"/api/v1/series?host="+host, &got)
+		return len(got.Series)
+	}
+	for deadline := time.Now().Add(20 * time.Second); series(addr, "web-1") == 0 || saved(addr, "web-1") == 0; time.Sleep(50 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("no value of the agent was saved")
+		}
+	}
+	var got struct {
+		Hosts []struct{ Name, State string }
+	}
+	getJSON(t, "http://"+addr+"/api/v1/hosts", &got)
+	if want := "[{main up} {web-1 up} {web-2 unknown}]"; fmt.Sprint(got.Hosts) != want {
+		t.Errorf("hosts = %v, want %s", got.Hosts, want)
+	}
+	stopAgent()
+	if err := <-agentDone; err != nil {
+		t.Errorf("agent: %v", err)
+	}
+
+	// 200으로 답한 보고는 바로 종료해도 저장되어야 한다.
+	now := time.Now().UTC()
+	body, err := json.Marshal(report.New(strings.Repeat("0a", 16), 5*time.Second, now, nil, []metric.Batch{
+		{At: now.Truncate(time.Second), Samples: []metric.Sample{{Metric: "mem.used_percent", Value: 50}}},
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "http://"+ingestAddr+report.Path("web-2"), bytes.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+agentToken)
+	req.Header.Set("Content-Type", "application/json")
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := res.Body.Close(); err != nil || res.StatusCode != http.StatusOK {
+		t.Fatalf("report: status %d, %v", res.StatusCode, err)
+	}
+	logs := stop()
+	last := strings.Index(logs, "shutdown started")
+	complete := strings.Index(logs, "shutdown complete")
+	for _, message := range []string{"http server stopped", "ingest server stopped"} {
+		if i := strings.Index(logs, message); i < last || i > complete {
+			t.Errorf("%q is missing or out of order in %s", message, logs)
+		}
+	}
+	if strings.Contains(logs, agentToken) {
+		t.Error("logs contain the token")
+	}
+
+	addr, stop = startServer(t, env)
+	defer stop()
+	if n := series(addr, "web-2"); n != 1 {
+		t.Errorf("%d series of web-2 after the restart, want 1", n)
+	}
+}
+
 // telegramServer는 받은 메시지를 기억하고 status로 답한다.
 func telegramServer(t *testing.T, status int) (url string, texts func() []string) {
 	t.Helper()
@@ -368,7 +515,7 @@ func TestTestTelegramFlag(t *testing.T) {
 }
 
 func TestHostName(t *testing.T) {
-	if name, err := hostName("configured"); err != nil || name != "configured" {
+	if name, err := setting.HostName("configured"); err != nil || name != "configured" {
 		t.Errorf("got %q, %v", name, err)
 	}
 }

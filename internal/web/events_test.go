@@ -6,10 +6,12 @@ import (
 	"context"
 	"io"
 	"log/slog"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -18,7 +20,6 @@ import (
 	"time"
 
 	"github.com/KiHwanY/pulse/internal/alert"
-	"github.com/KiHwanY/pulse/internal/collector"
 	"github.com/KiHwanY/pulse/internal/storage"
 )
 
@@ -105,12 +106,14 @@ func TestEventsSendsChangesAndKeepsAlive(t *testing.T) {
 			next := healthyStatus()
 			if old := data.Load(); old != nil {
 				next = *old
-				next.Collectors = append([]collector.ProbeStatus{}, old.Collectors...)
+				next.Hosts = slices.Clone(old.Hosts)
+				next.Hosts[0].Collectors = slices.Clone(old.Hosts[0].Collectors)
+				next.SavedAt = maps.Clone(old.SavedAt)
 			}
 			change(&next)
 			data.Store(&next)
 		}
-		set(func(*StatusData) {})
+		set(func(d *StatusData) { *d = hostsStatus() })
 		stopped := make(chan struct{})
 		d := testDeps(t)
 		d.Done = stopped
@@ -130,16 +133,20 @@ func TestEventsSendsChangesAndKeepsAlive(t *testing.T) {
 
 		want := 1
 		changes := map[string]func(*StatusData){
-			"new batch":         func(d *StatusData) { d.Latest.At = d.Latest.At.Add(10 * time.Second) },
-			"saved":             func(d *StatusData) { d.Storage.LastSuccess = d.Storage.LastSuccess.Add(10 * time.Second) },
+			"new batch":         func(d *StatusData) { d.Hosts[0].Latest.At = d.Hosts[0].Latest.At.Add(10 * time.Second) },
+			"saved":             func(d *StatusData) { d.SavedAt["web-1"] = d.SavedAt["web-1"].Add(10 * time.Second) },
+			"storage delayed":   func(d *StatusData) { d.Storage.Delayed = true },
+			"other host down":   func(d *StatusData) { d.Hosts[1].State = storage.StateDown },
+			"other host clock":  func(d *StatusData) { d.Hosts[1].Skew = time.Hour },
+			"name conflict":     func(d *StatusData) { d.Hosts[2].Conflict = true },
 			"storage down":      func(d *StatusData) { d.Storage.State = storage.StateDown },
 			"storage reason":    func(d *StatusData) { d.Storage.Reason = "disk_full" },
-			"collector down":    func(d *StatusData) { d.Collectors[0].State = storage.StateDown },
-			"collector reason":  func(d *StatusData) { d.Collectors[0].Reason = "stuck" },
+			"collector down":    func(d *StatusData) { d.Hosts[0].Collectors[0].State = storage.StateDown },
+			"collector reason":  func(d *StatusData) { d.Hosts[0].Collectors[0].Reason = "stuck" },
 			"alert":             func(d *StatusData) { d.Alerts.Active = alertStatus().Active },
-			"rule has no value": func(d *StatusData) { d.Alerts.NoValue = []string{"a"} },
+			"rule has no value": func(d *StatusData) { d.Alerts.Rules = map[string]alert.RuleStatus{"web-1": {NoValue: []string{"a"}}} },
 			"delivery":          func(d *StatusData) { d.Alerts.Delivery.State = alert.DeliveryDown },
-			"collector removed": func(d *StatusData) { d.Collectors = d.Collectors[:len(d.Collectors)-1] },
+			"collector removed": func(d *StatusData) { d.Hosts[0].Collectors = d.Hosts[0].Collectors[:len(d.Hosts[0].Collectors)-1] },
 		}
 		for name, change := range changes {
 			set(change)
@@ -151,7 +158,11 @@ func TestEventsSendsChangesAndKeepsAlive(t *testing.T) {
 		}
 
 		// 보낼 만한 변화가 아니면 15초를 기다린다.
-		set(func(d *StatusData) { d.Collectors[0].LastAttempt = time.Now() })
+		set(func(d *StatusData) {
+			d.Hosts[0].Collectors[0].LastAttempt = time.Now()
+			d.Storage.LastSuccess = time.Now() // 다른 호스트의 새 값과 저장이다
+			d.Hosts[1].Latest.At, d.SavedAt["web-2"] = time.Now(), time.Now()
+		})
 		time.Sleep(streamKeepAlive - time.Nanosecond)
 		synctest.Wait()
 		if w.events() != want {
@@ -274,7 +285,7 @@ func TestEventsKeepsMultilineDataTogether(t *testing.T) {
 	}
 
 	data := healthyStatus()
-	data.Collectors = append(data.Collectors, up("disk:"+awkwardPath))
+	data.Hosts[0].Collectors = append(data.Hosts[0].Collectors, up("disk:"+awkwardPath))
 	_, fragment := serveRequest(t, dashboardHandler(t, data, &fakeStore{}), "GET", "/fragments/status")
 	event := strings.TrimSuffix(string(statusEvent(fragment)), "\n\n")
 	for line := range strings.SplitSeq(event, "\n") {
@@ -294,7 +305,7 @@ func TestEventsOnRealServer(t *testing.T) {
 	d.Done = ctx.Done()
 	d.Status = func() StatusData {
 		data := healthyStatus()
-		data.Latest.At = data.Latest.At.Add(time.Duration(batches.Load()) * time.Second)
+		data.Hosts[0].Latest.At = data.Hosts[0].Latest.At.Add(time.Duration(batches.Load()) * time.Second)
 		return data
 	}
 	h, err := NewHandler(d)
@@ -310,7 +321,7 @@ func TestEventsOnRealServer(t *testing.T) {
 		t.Fatal(err)
 	}
 	served := make(chan error, 1)
-	go func() { served <- Serve(ctx, srv, ln, 5*time.Second, slog.New(slog.DiscardHandler)) }()
+	go func() { served <- Serve(ctx, "http", srv, ln, 5*time.Second, slog.New(slog.DiscardHandler)) }()
 
 	var streams []*bufio.Scanner
 	for range maxStreams {

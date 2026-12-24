@@ -1,4 +1,4 @@
-package config
+package setting
 
 import (
 	"bytes"
@@ -12,7 +12,8 @@ import (
 const testToken = "test-secret-123"
 
 func TestSecretIsMaskedOnEveryOutputPath(t *testing.T) {
-	cfg := Config{Telegram: TelegramConfig{BotToken: NewSecret(testToken)}}
+	type telegram struct{ BotToken Secret }
+	cfg := struct{ Telegram telegram }{telegram{BotToken: NewSecret(testToken)}}
 
 	outputs := map[string]string{}
 	for _, verb := range []string{"%v", "%+v", "%#v", "%s", "%q", "%d", "%x"} {

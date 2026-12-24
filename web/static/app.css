@@ -189,15 +189,28 @@ td span.value {
   white-space: nowrap;
 }
 
+/* 좁은 화면에서는 이름과 상태만 남긴다. 값은 호스트를 고르면 나온다. */
+@media (max-width: 480px) {
+  table.hosts .value,
+  table.hosts thead th:nth-child(n + 3) {
+    display: none;
+  }
+}
+
+nav.hosts a {
+  overflow-wrap: anywhere;
+}
+
 dl {
   display: grid;
-  grid-template-columns: max-content 1fr;
+  grid-template-columns: max-content minmax(0, 1fr);
   gap: 0.15rem 1rem;
   margin: 1rem 0;
 }
 
 dd {
   margin: 0;
+  overflow-wrap: anywhere;
 }
 
 /* 갱신이 끊기면 지난 값임을 흐림과 취소선으로 알린다. 문구는 위에 나온다. */
@@ -218,6 +231,7 @@ dd {
   margin: 1.5rem 0 1rem;
 }
 
+nav.hosts,
 .controls nav,
 .controls form {
   display: flex;

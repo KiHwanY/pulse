@@ -238,10 +238,10 @@ func TestSeriesAreSortedAndPersisted(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "sub", "pulse.db")
 	b := openTest(t, path)
 	result, err := b.Append(t.Context(), []Batch{
-		{Host: "b", At: at(1, 0, 0), Samples: []Sample{{"disk", "/z", 1}, {"disk", "/", 1}, {"cpu", "", 1}}},
-		{Host: "a", At: at(1, 0, 0), Samples: []Sample{{"cpu", "", math.NaN()}, {"mem", "", math.Inf(1)}, {"cpu", "", 7}}},
+		{Host: "b", At: at(1, 0, 0), Samples: []Sample{{Metric: "disk", Label: "/z", Value: 1}, {Metric: "disk", Label: "/", Value: 1}, {Metric: "cpu", Label: "", Value: 1}}},
+		{Host: "a", At: at(1, 0, 0), Samples: []Sample{{Metric: "cpu", Label: "", Value: math.NaN()}, {Metric: "mem", Label: "", Value: math.Inf(1)}, {Metric: "cpu", Label: "", Value: 7}}},
 	})
-	if err != nil || result.Dropped != 2 {
+	if err != nil || len(result.Dropped) != 1 || result.Dropped["a"] != 2 {
 		t.Fatalf("append = %+v, %v; want 2 dropped", result, err)
 	}
 	all := []SeriesKey{{"a", "cpu", ""}, {"b", "cpu", ""}, {"b", "disk", "/"}, {"b", "disk", "/z"}}
@@ -262,27 +262,77 @@ func TestSeriesAreSortedAndPersisted(t *testing.T) {
 	check(b)
 
 	// 다시 연 뒤에도 ID가 겹치지 않는다.
-	mustAppend(t, b, Batch{Host: "c", At: at(1, 0, 10), Samples: []Sample{{"cpu", "", 9}}})
+	mustAppend(t, b, Batch{Host: "c", At: at(1, 0, 10), Samples: []Sample{{Metric: "cpu", Label: "", Value: 9}}})
 	got, err := b.Range(t.Context(), Query{Key: SeriesKey{"a", "cpu", ""}, From: at(0, 0, 0), To: at(2, 0, 0)})
 	if err != nil || len(got) != 1 || got[0].Avg != 7 {
 		t.Errorf("series a changed: %v, %v", got, err)
 	}
 }
 
-func TestSeriesLimitKeepsExistingSeries(t *testing.T) {
+func manySeries(host string, when time.Time, n int) Batch {
+	batch := Batch{Host: host, At: when}
+	for i := range n {
+		batch.Samples = append(batch.Samples, Sample{Metric: "m", Label: strconv.Itoa(i), Value: 1})
+	}
+	return batch
+}
+
+func TestSeriesLimitPerHost(t *testing.T) {
 	b := newTest(t)
-	batch := Batch{Host: "h", At: at(1, 0, 0)}
-	for i := range maxSeries + 5 {
-		batch.Samples = append(batch.Samples, Sample{"m", strconv.Itoa(i), 1})
+	for _, tt := range []struct {
+		batch   Batch
+		dropped int
+	}{
+		{manySeries("h", at(1, 0, 0), maxHostSeries+5), 5},
+		{manySeries("h", at(1, 0, 10), maxHostSeries), 0}, // 이미 있는 시계열은 계속 쓴다
+		{cpuBatch(at(1, 0, 20), 1), 1},
+		{manySeries("other", at(1, 0, 0), 10), 0},
+	} {
+		result, err := b.Append(t.Context(), []Batch{tt.batch})
+		if err != nil || result.Dropped[tt.batch.Host] != tt.dropped {
+			t.Errorf("append %s = %+v, %v; want %d dropped", tt.batch.Host, result, err, tt.dropped)
+		}
 	}
-	result, err := b.Append(t.Context(), []Batch{batch})
-	if err != nil || result.Dropped != 5 {
-		t.Fatalf("append = %+v, %v; want 5 dropped", result, err)
+}
+
+func TestSeriesLimitTotal(t *testing.T) {
+	b := newTest(t)
+	var batches []Batch
+	for i := range maxSeries / maxHostSeries {
+		batches = append(batches, manySeries(strconv.Itoa(i), at(1, 0, 0), maxHostSeries))
 	}
-	result, err = b.Append(t.Context(), []Batch{{Host: "h", At: at(1, 0, 10), Samples: []Sample{{"m", "0", 2}, {"new", "", 1}}}})
-	if err != nil || result.Dropped != 1 {
+	if result, err := b.Append(t.Context(), batches); err != nil || len(result.Dropped) != 0 {
+		t.Fatalf("append = %+v, %v", result, err)
+	}
+	if result, err := b.Append(t.Context(), []Batch{cpuBatch(at(1, 0, 0), 1)}); err != nil || len(result.Dropped) != 1 {
 		t.Errorf("append = %+v, %v; want 1 dropped", result, err)
 	}
+}
+
+// 응답을 잃은 에이전트가 같은 배치를 다시 보내도 점이 늘지 않는다.
+func TestIdempotentAppend(t *testing.T) {
+	b := newTest(t)
+	batches := []Batch{hostBatch("a", at(1, 0, 0), 1), hostBatch("a", at(1, 0, 10), 2), hostBatch("b", at(1, 0, 0), 9)}
+	check := func(when string) {
+		t.Helper()
+		for host, want := range map[string]int{"a": 2, "b": 1} {
+			points, err := b.Range(t.Context(), Query{Key: SeriesKey{Host: host, Metric: "cpu"}, From: at(1, 0, 0), To: at(2, 0, 0)})
+			if err != nil || len(points) != want || points[0].Count != 1 {
+				t.Errorf("%s: %s has %+v, %v", when, host, points, err)
+			}
+		}
+	}
+	mustAppend(t, b, batches...)
+	mustAppend(t, b, batches...)
+	check("sent twice")
+	mustMaintain(t, b, at(5, 0, 0), 0)
+	if n := bucketKeys(t, b, bucketRecent); n != 0 {
+		t.Fatalf("%d batches are not compacted", n)
+	}
+	mustAppend(t, b, batches[0]) // 정리된 블록에 다시 온다
+	check("sent again after compaction")
+	mustMaintain(t, b, at(5, 0, 0), 0)
+	check("compacted again")
 }
 
 func TestFailedAppendDoesNotLeaveNames(t *testing.T) {
@@ -296,7 +346,7 @@ func TestFailedAppendDoesNotLeaveNames(t *testing.T) {
 	}
 
 	setSequence(math.MaxUint32) // 새 시계열 ID를 만들 수 없어 트랜잭션이 취소된다
-	added := Batch{Host: "new", At: at(1, 0, 10), Samples: []Sample{{"cpu", "", 2}}}
+	added := Batch{Host: "new", At: at(1, 0, 10), Samples: []Sample{{Metric: "cpu", Label: "", Value: 2}}}
 	if _, err := b.Append(t.Context(), []Batch{cpuBatch(at(1, 0, 10), 2), added}); err == nil {
 		t.Fatal("append succeeded without a free id")
 	}
@@ -320,9 +370,9 @@ func TestInvalidUTF8NamesAreNotSaved(t *testing.T) {
 	for range 2 { // 다시 열어도 시계열이 늘지 않는다
 		b := openTest(t, path)
 		result, err := b.Append(t.Context(), []Batch{{Host: "h", At: at(1, 0, 0), Samples: []Sample{
-			{"disk", "/mnt/\xff\xfe", 1}, {"\xff", "", 1}, {"disk", "/한글", 1},
+			{Metric: "disk", Label: "/mnt/\xff\xfe", Value: 1}, {Metric: "\xff", Label: "", Value: 1}, {Metric: "disk", Label: "/한글", Value: 1},
 		}}})
-		if err != nil || result.Dropped != 2 {
+		if err != nil || result.Dropped["h"] != 2 {
 			t.Errorf("append = %+v, %v; want 2 dropped", result, err)
 		}
 		if keys, err := b.Series(t.Context(), ""); err != nil || len(keys) != 1 || keys[0].Label != "/한글" {

@@ -17,13 +17,13 @@ import (
 	"time"
 
 	"github.com/KiHwanY/pulse/internal/alert"
-	"github.com/KiHwanY/pulse/internal/config"
+	"github.com/KiHwanY/pulse/internal/setting"
 )
 
 const testToken = "123456:TEST-token_x"
 
 func client(url string) *Telegram {
-	return NewTelegram(url, config.NewSecret(testToken), config.NewSecret("-1001"))
+	return NewTelegram(url, setting.NewSecret(testToken), setting.NewSecret("-1001"))
 }
 
 // check는 실패의 종류를 확인하고, 어떤 출력에도 토큰이 없는지 본다.

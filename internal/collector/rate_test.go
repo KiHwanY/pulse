@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/KiHwanY/pulse/internal/storage"
+	"github.com/KiHwanY/pulse/internal/metric"
 )
 
 const interval = 10 * time.Second
@@ -56,26 +56,26 @@ func TestRateCPU(t *testing.T) {
 
 func TestRateNetwork(t *testing.T) {
 	start := []NetCounter{{"eth0", 1000, 500}, {"eth1", 1000, 500}}
-	rx := func(name string, v float64) storage.Sample {
-		return storage.Sample{Metric: MetricNetReceive, Label: name, Value: v}
+	rx := func(name string, v float64) metric.Sample {
+		return metric.Sample{Metric: MetricNetReceive, Label: name, Value: v}
 	}
-	tx := func(name string, v float64) storage.Sample {
-		return storage.Sample{Metric: MetricNetTransmit, Label: name, Value: v}
+	tx := func(name string, v float64) metric.Sample {
+		return metric.Sample{Metric: MetricNetTransmit, Label: name, Value: v}
 	}
 	tests := []struct {
 		name string
 		at   Reading
 		next []NetCounter
-		want []storage.Sample
+		want []metric.Sample
 	}{
 		{"normal", reading(interval, interval), []NetCounter{{"eth0", 2000, 600}, {"eth1", 1000, 500}},
-			[]storage.Sample{rx("eth0", 100), tx("eth0", 10), rx("eth1", 0), tx("eth1", 0)}},
+			[]metric.Sample{rx("eth0", 100), tx("eth0", 10), rx("eth1", 0), tx("eth1", 0)}},
 		{"uses monotonic time", reading(12*time.Second, interval), []NetCounter{{"eth0", 2000, 600}},
-			[]storage.Sample{rx("eth0", 100), tx("eth0", 10)}},
+			[]metric.Sample{rx("eth0", 100), tx("eth0", 10)}},
 		{"one counter reset drops both", reading(interval, interval), []NetCounter{{"eth0", 5, 600}, {"eth1", 1100, 500}},
-			[]storage.Sample{rx("eth1", 10), tx("eth1", 0)}},
+			[]metric.Sample{rx("eth1", 10), tx("eth1", 0)}},
 		{"new interface", reading(interval, interval), []NetCounter{{"eth0", 1000, 500}, {"wlan0", 1 << 40, 1 << 40}},
-			[]storage.Sample{rx("eth0", 0), tx("eth0", 0)}},
+			[]metric.Sample{rx("eth0", 0), tx("eth0", 0)}},
 		{"suspended", reading(25*time.Second, interval), []NetCounter{{"eth0", 1 << 40, 600}}, nil},
 		{"wall clock went backwards", reading(-time.Second, interval), []NetCounter{{"eth0", 2000, 600}}, nil},
 		{"gap too long", reading(31*time.Second, 31*time.Second), []NetCounter{{"eth0", 2000, 600}}, nil},

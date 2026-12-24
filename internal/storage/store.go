@@ -5,6 +5,8 @@ import (
 	"context"
 	"errors"
 	"time"
+
+	"github.com/KiHwanY/pulse/internal/metric"
 )
 
 var (
@@ -23,22 +25,23 @@ var (
 // SeriesKey는 시계열 하나를 가리킨다.
 type SeriesKey struct{ Host, Metric, Label string }
 
-// Sample은 한 시계열의 값 하나다.
-type Sample struct {
-	Metric, Label string
-	Value         float64
-}
+// 배치 타입은 에이전트와 함께 쓰므로 metric에 있다.
+type (
+	Sample = metric.Sample
+	Batch  = metric.Batch
+	State  = metric.State
+)
 
-// Batch는 한 호스트의 한 수집 주기다. At은 초 단위로 저장된다.
-type Batch struct {
-	Host    string
-	At      time.Time
-	Samples []Sample
-}
+// 상태도 metric의 것을 그대로 쓴다.
+const (
+	StateUnknown = metric.StateUnknown
+	StateUp      = metric.StateUp
+	StateDown    = metric.StateDown
+)
 
 // AppendResult는 저장 결과다.
 type AppendResult struct {
-	Dropped int // 시계열 상한을 넘거나 NaN·무한대라서 버린 샘플 수
+	Dropped map[string]int // 호스트별로, 시계열 상한을 넘거나 NaN·무한대라서 버린 샘플 수
 }
 
 // Query는 시계열 하나의 [From, To) 구간 조회다.
@@ -85,11 +88,4 @@ type Store interface {
 	// PutAlertState는 알림 상태를 통째로 바꾼다. 내용은 해석하지 않는다.
 	PutAlertState(ctx context.Context, state []byte) error
 	Close() error
-}
-
-// ValidTime은 저장할 수 있는 시각인지 알려준다. 2020년 이전은 시계가 아직
-// 맞지 않은 것으로 본다.
-func ValidTime(t time.Time) bool {
-	const year2020 = 1577836800
-	return t.Unix() >= year2020
 }

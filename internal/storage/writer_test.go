@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"slices"
+	"strconv"
 	"sync"
 	"syscall"
 	"testing"
@@ -74,6 +75,7 @@ func startWriter(t *testing.T, s Store) (w *Writer, stop func() error) {
 	start := time.Now()
 	w = NewWriter(s, WriterOptions{
 		Retention: 24 * time.Hour,
+		Interval:  10 * time.Second,
 		Read:      func() (time.Time, time.Duration) { return at(0, 0, 0).Add(time.Since(start)), time.Since(start) },
 		Logger:    slog.New(slog.DiscardHandler),
 	})
@@ -264,22 +266,6 @@ func TestWriterSavesAlertsWithoutAffectingMetrics(t *testing.T) {
 	})
 }
 
-func TestWriterStatusDelayed(t *testing.T) {
-	for _, tt := range []struct {
-		s    WriterStatus
-		want bool
-	}{
-		{WriterStatus{State: StateUp, Queued: 3}, false},
-		{WriterStatus{State: StateUp, Queued: 4}, true},
-		{WriterStatus{State: StateUnknown, Queued: 4}, true},
-		{WriterStatus{State: StateDown, Queued: 60}, false},
-	} {
-		if got := tt.s.Delayed(); got != tt.want {
-			t.Errorf("%+v: %v", tt.s, got)
-		}
-	}
-}
-
 func TestWriterDelaysRetentionUntilClockIsTrusted(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		store := &fakeStore{}
@@ -301,26 +287,105 @@ func TestWriterDelaysRetentionUntilClockIsTrusted(t *testing.T) {
 	})
 }
 
-func TestWriterRemembersLatestBatch(t *testing.T) {
+func hostBatch(host string, when time.Time, value float64) Batch {
+	b := cpuBatch(when, value)
+	b.Host = host
+	return b
+}
+
+func TestWriterDelayed(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		store := &fakeStore{}
-		store.set(errors.New("broken"), nil)
+		release := make(chan struct{})
+		store.set(nil, release)
 		w, stop := startWriter(t, store)
-		if b, ok := w.Latest(); ok || !b.At.IsZero() {
-			t.Errorf("latest before the first batch = %+v, %v", b, ok)
+		for host := range 16 { // 여러 호스트가 한꺼번에 보내는 것은 지연이 아니다
+			w.Enqueue(hostBatch(strconv.Itoa(host), at(0, 0, 0), 1))
 		}
-		for i := 1; i <= 2; i++ { // 저장이 실패해도 갱신된다
-			w.Enqueue(cpuBatch(at(0, 0, i), float64(i)))
-			synctest.Wait()
-			if b, ok := w.Latest(); !ok || !b.At.Equal(at(0, 0, i)) || b.Samples[0].Value != float64(i) {
-				t.Errorf("latest = %+v, %v", b, ok)
-			}
+		time.Sleep(30 * time.Second)
+		if s := w.Status(); s.Delayed || s.Queued != 16 {
+			t.Errorf("after 30s: %+v", s)
 		}
-		w.Enqueue(Batch{At: at(0, 0, 9)}) // 받아들이지 않은 배치는 남기지 않는다
-		if b, _ := w.Latest(); !b.At.Equal(at(0, 0, 2)) {
-			t.Errorf("latest = %+v after a rejected batch", b)
+		time.Sleep(time.Second)
+		if s := w.Status(); !s.Delayed {
+			t.Errorf("after 31s: %+v", s)
+		}
+		store.set(errors.New("boom"), nil)
+		close(release)
+		synctest.Wait()
+		if s := w.Status(); s.Delayed || s.State != StateDown { // 실패는 지연이 아니라 다운이다
+			t.Errorf("after a failure: %+v", s)
 		}
 		store.set(nil, nil)
+		time.Sleep(time.Second)
+		synctest.Wait()
+		if s := w.Status(); s.Delayed || s.Queued != 0 {
+			t.Errorf("after saving: %+v", s)
+		}
+		if err := stop(); err != nil {
+			t.Errorf("Run: %v", err)
+		}
+	})
+}
+
+func TestWriterKeepsHostsApart(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		store := &fakeStore{}
+		release := make(chan struct{})
+		store.set(nil, release)
+		w, stop := startWriter(t, store)
+		w.Enqueue(hostBatch("local", at(0, 0, 1), 1))
+		synctest.Wait() // 저장 도중 멈춘다
+		many := func(n int) (out []Batch) {
+			for i := range n {
+				out = append(out, hostBatch("busy", at(0, 1, i), float64(i)))
+			}
+			return out
+		}
+		if w.Offer(many(queueCapacity + 1)) {
+			t.Error("accepted more than the capacity")
+		}
+		if !w.Offer(many(queueCapacity-1)) || w.Offer(many(2)) || !w.Offer(many(1)) || w.Offer(many(1)) {
+			t.Error("offers must be all or nothing up to the capacity")
+		}
+		if w.Offer([]Batch{hostBatch("quiet", time.Unix(0, 0), 1)}) {
+			t.Error("accepted an invalid time")
+		}
+		if !w.Offer([]Batch{hostBatch("quiet", at(0, 0, 1), 1)}) {
+			t.Error("a full host blocked another host")
+		}
+		for i := range queueCapacity { // 이 서버의 배치는 자기 것만 밀어낸다
+			w.Enqueue(hostBatch("local", at(0, 2, i), 1))
+		}
+		if s := w.Status(); s.Queued != 2*queueCapacity+1 {
+			t.Errorf("status = %+v", s)
+		}
+		if !w.SavedAt("quiet").IsZero() {
+			t.Error("saved time before saving")
+		}
+		store.set(nil, nil)
+		close(release)
+		synctest.Wait()
+
+		saved := map[string]int{}
+		for _, b := range store.saved {
+			saved[b.Host]++
+		}
+		if saved["busy"] != queueCapacity || saved["quiet"] != 1 || saved["local"] != queueCapacity+1 {
+			t.Errorf("saved = %v", saved)
+		}
+		if s := w.Status(); s.Dropped != 0 || s.Queued != 0 {
+			t.Errorf("status = %+v", s)
+		}
+		before := w.SavedAt("quiet")
+		time.Sleep(time.Minute)
+		if !w.Offer(many(queueCapacity)) {
+			t.Error("the queue is still full after saving")
+		}
+		synctest.Wait()
+		if before.IsZero() || !w.SavedAt("quiet").Equal(before) || !w.SavedAt("busy").After(before) {
+			t.Errorf("saved at quiet=%v busy=%v", w.SavedAt("quiet"), w.SavedAt("busy"))
+		}
 		if err := stop(); err != nil {
 			t.Errorf("Run: %v", err)
 		}

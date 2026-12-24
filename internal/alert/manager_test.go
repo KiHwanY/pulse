@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/KiHwanY/pulse/internal/collector"
+	"github.com/KiHwanY/pulse/internal/hosts"
 	"github.com/KiHwanY/pulse/internal/storage"
 )
 
@@ -27,7 +28,8 @@ type fixture struct {
 
 	mu     sync.Mutex
 	in     Input
-	skew   time.Duration // 벽시계의 어긋남
+	batch  []time.Duration // 호스트별로 마지막 배치를 받은 때
+	skew   time.Duration   // 벽시계의 어긋남
 	sent   []string
 	sentAt []time.Duration
 	reply  func(n int) error // n번째(0부터) 발송의 결과
@@ -43,10 +45,16 @@ func testRule() Rule {
 func newFixture(t *testing.T, rules ...Rule) *fixture {
 	f := &fixture{t: t, start: time.Now(), rules: rules}
 	f.in.Storage.State = storage.StateUp
+	f.addHost("web-1", true)
 	for _, name := range []string{"cpu", "memory", "swap", "network", "disk", "disk:/", "disk:/data"} {
-		f.in.Collectors = append(f.in.Collectors, collector.ProbeStatus{Name: name, State: storage.StateUp})
+		f.in.Hosts[0].Collectors = append(f.in.Hosts[0].Collectors, collector.ProbeStatus{Name: name, State: storage.StateUp})
 	}
 	return f
+}
+
+func (f *fixture) addHost(name string, local bool) {
+	f.in.Hosts = append(f.in.Hosts, hosts.Status{Name: name, Local: local, State: storage.StateUp, Interval: 10 * time.Second})
+	f.batch = append(f.batch, 0)
 }
 
 func (f *fixture) Send(ctx context.Context, text string) error {
@@ -70,12 +78,16 @@ func (f *fixture) Send(ctx context.Context, text string) error {
 func (f *fixture) run(sender Sender) (stop func()) {
 	f.t.Helper()
 	m, err := New(Options{
-		Host: "web-1", Interval: 10 * time.Second, Rules: f.rules, Location: time.FixedZone("KST", 9*60*60),
+		Rules: f.rules, Location: time.FixedZone("KST", 9*60*60),
 		Input: func() Input {
 			f.mu.Lock()
 			defer f.mu.Unlock()
 			in := f.in
-			in.Collectors = slices.Clone(in.Collectors)
+			in.Hosts = slices.Clone(in.Hosts)
+			for i := range in.Hosts {
+				in.Hosts[i].Collectors = slices.Clone(in.Hosts[i].Collectors)
+				in.Hosts[i].BatchAge = time.Since(f.start) - f.batch[i]
+			}
 			return in
 		},
 		Read: func() (time.Time, time.Duration) {
@@ -105,19 +117,24 @@ func (f *fixture) set(change func(in *Input)) {
 
 func (f *fixture) probe(name string, state storage.State, reason string) {
 	f.set(func(in *Input) {
-		for i := range in.Collectors {
-			if in.Collectors[i].Name == name {
-				in.Collectors[i].State, in.Collectors[i].Reason = state, reason
+		for i, p := range in.Hosts[0].Collectors {
+			if p.Name == name {
+				in.Hosts[0].Collectors[i].State, in.Hosts[0].Collectors[i].Reason = state, reason
 			}
 		}
 	})
 }
 
-// feed는 d 동안 주기마다 같은 값을 담은 배치를 만든다.
+// feed는 d 동안 주기마다 살아 있는 모든 호스트에 같은 값을 담은 배치를 만든다.
 func (f *fixture) feed(d time.Duration, samples ...storage.Sample) {
 	for range int(d / (10 * time.Second)) {
 		f.set(func(in *Input) {
-			in.Latest = storage.Batch{Host: "web-1", At: time.Now().Add(f.skew), Samples: samples}
+			for i := range in.Hosts {
+				if h := &in.Hosts[i]; h.State == storage.StateUp {
+					h.Latest = storage.Batch{Host: h.Name, At: time.Now().Add(f.skew), Samples: samples}
+					h.LastSeen, f.batch[i] = time.Now(), time.Since(f.start)
+				}
+			}
 		})
 		time.Sleep(10 * time.Second)
 	}
@@ -163,7 +180,7 @@ func TestManagerFiresRemindsAndRecoversPerLabel(t *testing.T) {
 		f.feed(20*time.Second, disk("/", 10), disk("/data", 92.3))
 		f.expect("[경고] 디스크 사용률 /data")
 		if s := f.manager.Status(); len(s.Active) != 1 || s.Active[0].Condition != "90 % 이상" || s.Active[0].Target != "/data" ||
-			s.Delivery.State != DeliveryUp || s.Rules != 1 || s.NoValue != nil {
+			s.Delivery.State != DeliveryUp || s.Rules["web-1"].Count != 1 || s.Rules["web-1"].NoValue != nil {
 			t.Errorf("status = %+v", s)
 		}
 		f.feed(59*time.Minute, disk("/", 95), disk("/data", 94))
@@ -193,14 +210,14 @@ func TestManagerMissingValues(t *testing.T) {
 		f.probe("disk:/data", storage.StateDown, "stuck")
 		f.feed(4*time.Minute + 50*time.Second)
 		f.expect("[경고] 디스크 사용률 /data")
-		if s := f.manager.Status(); !slices.Equal(s.NoValue, []string{"디스크 사용률"}) {
-			t.Errorf("rules without a value = %q", s.NoValue)
+		if s := f.manager.Status(); !slices.Equal(s.Rules["web-1"].NoValue, []string{"디스크 사용률"}) {
+			t.Errorf("rules = %+v", s.Rules)
 		}
 		f.feed(2 * time.Hour)
 		f.expect("[경고] 디스크 사용률 /data", "[경고] 수집 실패 디스크 /data")
 
 		// 마운트를 해제하면 둘 다 끝난다. 복구라고 하지 않는다.
-		f.set(func(in *Input) { in.Collectors = in.Collectors[:6] })
+		f.set(func(in *Input) { in.Hosts[0].Collectors = in.Hosts[0].Collectors[:6] })
 		f.feed(6 * time.Minute)
 		f.expect("[경고] 디스크 사용률 /data", "[경고] 수집 실패 디스크 /data", "[종료] 디스크 사용률 /data", "[종료] 수집 실패 디스크 /data")
 		if s := f.manager.Status(); len(s.Active) != 0 {
@@ -219,7 +236,7 @@ func TestManagerReportsCollectionAndStorageFailures(t *testing.T) {
 		// 한꺼번에 생긴 실패는 메시지 하나로 묶는다.
 		f.probe("cpu", storage.StateDown, "timeout")
 		f.probe("network", storage.StateDown, "error")
-		f.set(func(in *Input) { in.Storage.Queued = 4 }) // 실패를 알리지 않고 멈춤
+		f.set(func(in *Input) { in.Storage.Delayed = true }) // 실패를 알리지 않고 멈춤
 		f.feed(4*time.Minute + 50*time.Second)
 		time.Sleep(9 * time.Second)
 		f.expect() // 5분이 되기 전에는 보내지 않는다
@@ -230,7 +247,7 @@ func TestManagerReportsCollectionAndStorageFailures(t *testing.T) {
 		}
 		f.probe("cpu", storage.StateUp, "")
 		f.probe("network", storage.StateUp, "")
-		f.set(func(in *Input) { in.Storage.Queued = 0 })
+		f.set(func(in *Input) { in.Storage.Delayed = false })
 		f.feed(6 * time.Minute)
 		if got := f.titles(); len(got) != 6 || got[5] != "[복구] 저장 실패" {
 			t.Errorf("sent %q", got)
@@ -286,7 +303,7 @@ func TestManagerRestart(t *testing.T) {
 		{"rule renamed", func(f *fixture) { f.rules[0].Name = "다른 이름" }, 95, []string{fired, "[경고] 다른 이름 /"}},
 		{"clock moved back", func(f *fixture) { f.skew = -24 * time.Hour }, 95, []string{fired}},
 		{"corrupt state", func(f *fixture) { f.saved = []byte("{") }, 95, []string{fired, fired}},
-		{"newer state", func(f *fixture) { f.saved = []byte(`{"version":2}`) }, 95, []string{fired, fired}},
+		{"newer state", func(f *fixture) { f.saved = []byte(`{"version":3}`) }, 95, []string{fired, fired}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -380,7 +397,7 @@ func TestManagerEndsAlertsGoneWhileStopped(t *testing.T) {
 		stop := f.run(f)
 		f.feed(80*time.Second, disk("/data", 95))
 		stop()
-		f.set(func(in *Input) { in.Collectors = in.Collectors[:6] })
+		f.set(func(in *Input) { in.Hosts[0].Collectors = in.Hosts[0].Collectors[:6] })
 		stop = f.run(f)
 		defer stop()
 		f.feed(3*time.Minute, disk("/", 10))
@@ -388,10 +405,18 @@ func TestManagerEndsAlertsGoneWhileStopped(t *testing.T) {
 	})
 }
 
+func disks(n int) (samples []storage.Sample) {
+	for i := range n {
+		samples = append(samples, disk(fmt.Sprintf("/d%03d", i), 95))
+	}
+	return samples
+}
+
 // 보내는 중인 알림은 목록이 넘쳐도 버리지 않고, 버린 수는 재시작해도 남는다.
 func TestManagerKeepsInflightAlertsWhenFull(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := newFixture(t, testRule())
+		f.addHost("web-2", false)
 		hold := make(chan struct{})
 		f.reply = func(n int) error {
 			if n == 0 {
@@ -402,11 +427,8 @@ func TestManagerKeepsInflightAlertsWhenFull(t *testing.T) {
 		}
 		stop := f.run(f)
 		f.feed(80*time.Second, disk("/first", 95))
-		samples := []storage.Sample{disk("/first", 95)}
-		for i := range 130 {
-			samples = append(samples, disk(fmt.Sprintf("/d%03d", i), 95))
-		}
-		f.feed(80*time.Second, samples...)
+		samples := append([]storage.Sample{disk("/first", 95)}, disks(265)...)
+		f.feed(80*time.Second, samples...) // 2건을 보내는 중에 530건이 더 생긴다
 		close(hold)
 		f.feed(20*time.Second, samples...)
 		stop()
@@ -414,10 +436,10 @@ func TestManagerKeepsInflightAlertsWhenFull(t *testing.T) {
 		f.reply, f.sent = nil, nil
 		stop = f.run(f)
 		defer stop()
-		f.feed(time.Minute, samples...)
+		f.feed(2*time.Minute, samples...)
 		got := f.titles()
-		if len(got) < 99 || got[0] != "[경고] 디스크 사용률 /d031" || !strings.HasSuffix(f.sent[0], "버린 알림 31건") {
-			t.Errorf("%d alerts: %q", len(got), f.sent)
+		if len(got) < 498 || got[0] != "[경고] 디스크 사용률 /d032" || !strings.HasSuffix(f.sent[0], "버린 알림 32건") {
+			t.Errorf("%d alerts, first %q", len(got), f.sent[0])
 		}
 	})
 }
@@ -484,39 +506,29 @@ func TestManagerKeepsEvaluatingWhileSenderHangs(t *testing.T) {
 	})
 }
 
-func TestManagerLimitsOutbox(t *testing.T) {
+// 호스트 하나의 이론상 최대인 343건이 한꺼번에 생겨도 버리지 않는다.
+func TestManagerKeepsEveryAlertOfOneHost(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		rule := testRule()
-		f := newFixture(t, rule)
+		f := newFixture(t, testRule())
 		f.reply = func(int) error { return &SendError{Reason: ReasonAuth, Status: 401} }
 		stop := f.run(f)
 		defer stop()
-		var samples []storage.Sample
-		for i := range 130 {
-			samples = append(samples, disk(fmt.Sprintf("/d%03d", i), 95))
-		}
-		f.feed(80*time.Second, samples...)
-		if s := f.manager.Status(); s.Delivery.Queued != 100 || s.Delivery.Dropped != 30 {
+		f.feed(80*time.Second, disks(343)...)
+		if s := f.manager.Status(); s.Delivery.Queued != 343 || s.Delivery.Dropped != 0 {
 			t.Fatalf("delivery = %+v", s.Delivery)
 		}
 		f.mu.Lock()
-		f.reply, f.sent = nil, nil
+		f.reply, f.sent, f.sentAt = nil, nil, nil
 		f.mu.Unlock()
-		f.feed(6*time.Minute, samples...)
-		if len(f.sent) < 2 || !strings.HasSuffix(f.sent[0], "보내지 못하고 버린 알림 30건") || strings.Contains(f.sent[1], "버린 알림") {
-			t.Errorf("messages = %q", f.sent)
-		}
-		next := 30 // 가장 오래된 것부터 버렸고 순서는 그대로다
+		f.feed(6*time.Minute, disks(343)...)
+		var fired []string
 		for _, title := range f.titles() {
 			if strings.HasPrefix(title, "[경고]") {
-				if want := fmt.Sprintf("[경고] 디스크 사용률 /d%03d", next); title != want {
-					t.Fatalf("got %q, want %q", title, want)
-				}
-				next++
+				fired = append(fired, title)
 			}
 		}
-		if next != 130 {
-			t.Errorf("last alert is %d", next-1)
+		if len(fired) != 343 || !slices.IsSorted(fired) || strings.Contains(strings.Join(f.sent, ""), "버린 알림") {
+			t.Errorf("%d alerts arrived", len(fired))
 		}
 		for i := 1; i < len(f.sentAt); i++ {
 			if gap := f.sentAt[i] - f.sentAt[i-1]; gap < sendInterval {
@@ -526,21 +538,159 @@ func TestManagerLimitsOutbox(t *testing.T) {
 	})
 }
 
-func TestManagerLimitsTargets(t *testing.T) {
+func TestManagerDropsRemindersFirst(t *testing.T) {
+	m := &Manager{Options: Options{Logger: slog.New(slog.DiscardHandler)}}
+	for i := range maxOutbox {
+		kind := eventFiring
+		if i == 5 || i == 300 {
+			kind = eventOngoing
+		}
+		m.outbox = append(m.outbox, notice{Kind: kind.kind(), Label: fmt.Sprint(i)})
+	}
+	m.inflight = 10
+	add := func(e event) bool {
+		ok := m.makeRoom(e)
+		if ok {
+			m.outbox = append(m.outbox, notice{Kind: e.kind(), Label: "new"})
+		}
+		return ok
+	}
+	find := func(label string) bool {
+		return slices.ContainsFunc(m.outbox, func(n notice) bool { return n.Label == label })
+	}
+	if !add(eventRecovered) || find("300") || !find("5") || !find("10") { // 보내는 중인 5번은 건드리지 않는다
+		t.Error("the waiting reminder must go first")
+	}
+	if !add(eventFiring) || find("10") || !find("9") {
+		t.Error("the oldest waiting alert must go next")
+	}
+	if add(eventOngoing) || !find("11") {
+		t.Error("a reminder must not replace an alert")
+	}
+	if len(m.outbox) != maxOutbox || m.delivery.Dropped != 3 || m.unreported != 3 {
+		t.Errorf("%d alerts, dropped %d", len(m.outbox), m.delivery.Dropped)
+	}
+}
+
+func TestManagerLimitsTargetsPerHost(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := newFixture(t, testRule())
+		f.addHost("web-2", false)
 		stop := f.run(nil)
-		var samples []storage.Sample
-		for i := range maxTargets + 50 {
-			samples = append(samples, disk(fmt.Sprintf("/d%03d", i), 95))
-		}
-		f.feed(3*time.Minute, samples...)
+		f.feed(3*time.Minute, disks(maxTargets+50)...)
 		stop()
-		if n := len(f.manager.Status().Active); n != maxTargets {
-			t.Errorf("%d alerts, want %d", n, maxTargets)
+		count := map[string]int{}
+		for _, a := range f.manager.Status().Active {
+			count[a.Host]++
 		}
-		if n := strings.Count(f.logs.String(), "too many alert targets"); n != 1 {
+		if count["web-1"] != maxTargets || count["web-2"] != maxTargets {
+			t.Errorf("alerts = %v, want %d each", count, maxTargets)
+		}
+		if n := strings.Count(f.logs.String(), "too many alert targets"); n != 2 {
 			t.Errorf("%d warnings", n)
+		}
+	})
+}
+
+func (f *fixture) state(i int, state storage.State) {
+	f.set(func(in *Input) { in.Hosts[i].State = state })
+}
+
+func TestManagerHostDown(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFixture(t, testRule())
+		f.addHost("web-2", false)
+		f.in.Hosts[1].Collectors = []collector.ProbeStatus{{Name: "cpu", State: storage.StateDown, Reason: "error"}}
+		stop := f.run(f)
+		defer stop()
+		f.feed(50*time.Second, disk("/", 95))
+		f.set(func(in *Input) { in.Hosts[0].Latest.Samples = nil })
+		f.state(1, storage.StateDown) // 지속 중이던 임계값과 수집 실패는 조용해진다
+		time.Sleep(119 * time.Second)
+		synctest.Wait()
+		f.expect()
+		time.Sleep(2 * time.Second)
+		synctest.Wait()
+		if len(f.sent) != 1 || !strings.HasPrefix(f.sent[0], "[경고] web-2 · 호스트 응답 없음\n마지막 수신: 2000-01-01 09:00:40 KST (2분 지속)\n시작: ") {
+			t.Fatalf("messages = %q", f.sent)
+		}
+
+		f.set(func(in *Input) { in.Hosts[0].State = storage.StateDown }) // 이 서버의 수집 멈춤이 섞이지 않게 한다
+		time.Sleep(4*time.Hour + 10*time.Second)
+		synctest.Wait()
+		f.expect("[경고] web-2 · 호스트 응답 없음", "[계속] web-2 · 호스트 응답 없음")
+
+		f.state(1, storage.StateUp)
+		f.feed(130*time.Second, disk("/", 10))
+		if got := f.titles(); len(got) != 3 || got[2] != "[복구] web-2 · 호스트 응답 없음" {
+			t.Errorf("sent %q", got)
+		}
+	})
+}
+
+// 경고 중이던 다른 알림은 다운된 동안 유지하되 다시 알리지 않고, 살아나면 이어서
+// 판단한다.
+func TestManagerPausesOtherAlertsWhileDown(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFixture(t, testRule())
+		f.addHost("web-2", false)
+		f.rules[0].Host = "web-2"
+		stop := f.run(f)
+		defer stop()
+		f.feed(80*time.Second, disk("/", 95))
+		f.state(1, storage.StateDown)
+		f.feed(3*time.Hour, disk("/", 95))
+		f.expect("[경고] web-2 · 디스크 사용률 /", "[경고] web-2 · 호스트 응답 없음")
+		if s := f.manager.Status(); len(s.Active) != 2 || s.Active[0].Host != "web-2" || s.Rules["web-1"].Count != 0 || s.Rules["web-2"].Count != 1 {
+			t.Errorf("status = %+v", s)
+		}
+		f.state(1, storage.StateUp)
+		f.feed(3*time.Minute, disk("/", 10))
+		if got := f.titles(); len(got) != 4 || !strings.HasPrefix(got[2], "[복구]") || !strings.HasPrefix(got[3], "[복구]") {
+			t.Errorf("sent %q", got)
+		}
+	})
+}
+
+func TestManagerManyHostsDownInOneMessage(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFixture(t, DefaultRules()...)
+		for i := range hosts.MaxNames {
+			f.addHost(fmt.Sprintf("host-%02d", i), false)
+			f.in.Hosts[i+1].State = storage.StateUnknown
+		}
+		stop := f.run(f)
+		defer stop()
+		f.feed(5 * time.Minute)
+		f.expect() // 확인 중에는 알리지 않는다
+		for i := range hosts.MaxNames {
+			f.state(i+1, storage.StateDown)
+		}
+		f.feed(3 * time.Minute)
+		if len(f.sent) != 1 || strings.Count(f.sent[0], "[경고]") != hosts.MaxNames || strings.Count(f.sent[0], "서버가 시작된 뒤 보고 없음") != hosts.MaxNames {
+			t.Errorf("messages = %q", f.sent)
+		}
+	})
+}
+
+// 호스트마다 자기 주기로 값이 오래됐는지 판단한다.
+func TestManagerUsesEachHostsInterval(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFixture(t)
+		f.addHost("web-2", false)
+		f.in.Hosts[1].Interval = time.Minute
+		stop := f.run(f)
+		defer stop()
+		f.feed(10 * time.Second)
+		time.Sleep(5*time.Minute + 45*time.Second)
+		synctest.Wait()
+		f.expect("[경고] 수집 멈춤") // 3 × 10초 + 5분
+		f.set(func(in *Input) { in.Hosts[1].Skew = time.Hour })
+		time.Sleep(2*time.Minute + 30*time.Second)
+		synctest.Wait()
+		f.expect("[경고] 수집 멈춤", "[경고] web-2 · 수집 멈춤") // 3 × 60초 + 5분
+		if !strings.Contains(f.sent[1], "원인: 시계가 어긋남") {
+			t.Errorf("message = %q", f.sent[1])
 		}
 	})
 }
@@ -564,7 +714,82 @@ func TestManagerSavesOnlyChanges(t *testing.T) {
 }
 
 func TestManagerRequiresOptions(t *testing.T) {
-	if _, err := New(Options{Host: "h"}); err == nil {
+	if _, err := New(Options{}); err == nil {
 		t.Error("New succeeded without required options")
 	}
+}
+
+// 3단계의 상태에는 호스트가 없다. 모두 이 서버의 것으로 이어받는다.
+func TestSavedVersion1(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFixture(t, testRule())
+		f.addHost("web-2", false)
+		f.saved = fmt.Appendf(nil, `{"version":1,"active":[{"name":"디스크 사용률","metric":"disk.used_percent","label":"/","condition":"90 %% 이상",
+			"since":%[1]q,"last_notified":%[1]q}],"outbox":[{"kind":"firing","name":"저장 실패","condition":"오류","hold_seconds":300,"at":%[1]q,"started":%[1]q}]}`,
+			time.Now().UTC().Format(time.RFC3339))
+		stop := f.run(f)
+		defer stop()
+		f.set(func(in *Input) { in.Hosts[1].State = storage.StateUnknown })
+		f.feed(3*time.Minute, disk("/", 95))
+		f.expect("[경고] 저장 실패")
+		f.feed(2*time.Minute, disk("/", 10))
+		f.expect("[경고] 저장 실패", "[복구] 디스크 사용률 /")
+		if !strings.Contains(string(f.saved), `"version":2`) {
+			t.Errorf("saved %s", f.saved)
+		}
+	})
+}
+
+func TestSavedHosts(t *testing.T) {
+	const fired, firedRemote = "[경고] 디스크 사용률 /", "[경고] web-2 · 디스크 사용률 /"
+	for _, tt := range []struct {
+		name   string
+		change func(f *fixture)
+		want   []string
+	}{
+		{"same", func(*fixture) {}, []string{fired, firedRemote}},
+		{"this server renamed", func(f *fixture) { f.in.Hosts[0].Name = "new-name" }, []string{fired, firedRemote}},
+		{"host removed", func(f *fixture) { f.in.Hosts, f.batch = f.in.Hosts[:1], f.batch[:1] }, []string{fired, firedRemote}},
+		{"host renamed", func(f *fixture) { f.in.Hosts[1].Name = "web-3" }, []string{fired, firedRemote, "[경고] web-3 · 디스크 사용률 /"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newFixture(t, testRule())
+				f.addHost("web-2", false)
+				stop := f.run(f)
+				f.feed(80*time.Second, disk("/", 95))
+				stop()
+				tt.change(f)
+				stop = f.run(f)
+				f.feed(3*time.Minute, disk("/", 95))
+				stop()
+				f.expect(tt.want...)
+				if removed := len(f.in.Hosts) == 1; removed && strings.Contains(string(f.saved), "web-2") {
+					t.Errorf("saved %s", f.saved)
+				}
+			})
+		})
+	}
+}
+
+// 응답 없음 경고는 서버를 다시 시작해도 다시 보내지 않는다.
+func TestSavedHostDown(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFixture(t)
+		f.addHost("web-2", false)
+		f.in.Hosts[1].State = storage.StateDown
+		stop := f.run(f)
+		f.feed(3 * time.Minute)
+		stop()
+		f.in.Hosts[1].State = storage.StateUnknown
+		stop = f.run(f)
+		defer stop()
+		f.feed(90 * time.Second)
+		f.state(1, storage.StateDown)
+		f.feed(10 * time.Minute)
+		f.expect("[경고] web-2 · 호스트 응답 없음")
+		f.state(1, storage.StateUp)
+		f.feed(150 * time.Second)
+		f.expect("[경고] web-2 · 호스트 응답 없음", "[복구] web-2 · 호스트 응답 없음")
+	})
 }

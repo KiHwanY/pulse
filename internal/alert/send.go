@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"time"
+
+	"github.com/KiHwanY/pulse/internal/outbound"
 )
 
 // 발송이 실패한 이유다.
@@ -12,10 +14,10 @@ const (
 	ReasonChat        = "chat"         // 대화 ID나 권한
 	ReasonChatMoved   = "chat_moved"   // 그룹의 ID가 바뀜
 	ReasonRateLimited = "rate_limited" // 전송 제한
-	ReasonTimeout     = "timeout"
-	ReasonDNS         = "dns"
-	ReasonTLS         = "tls"
-	ReasonNetwork     = "network"
+	ReasonTimeout     = outbound.ReasonTimeout
+	ReasonDNS         = outbound.ReasonDNS
+	ReasonTLS         = outbound.ReasonTLS
+	ReasonNetwork     = outbound.ReasonNetwork
 	ReasonServer      = "server"
 	ReasonBadResponse = "bad_response"
 )

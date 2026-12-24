@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/KiHwanY/pulse/internal/storage"
+	"github.com/KiHwanY/pulse/internal/metric"
 )
 
 const maxBackoff = 5 * time.Minute
@@ -20,7 +20,7 @@ const (
 // ProbeStatus는 수집 항목 하나의 상태다.
 type ProbeStatus struct {
 	Name                string // cpu, memory, swap, network, disk, disk:/경로
-	State               storage.State
+	State               metric.State
 	LastAttempt         time.Time // 없으면 zero
 	LastSuccess         time.Time // 없으면 zero
 	ConsecutiveFailures int
@@ -84,7 +84,7 @@ func (p *probe) due(now, interval time.Duration) bool {
 }
 
 func (p *probe) succeed(at Reading) {
-	p.status.State = storage.StateUp
+	p.status.State = metric.StateUp
 	p.status.LastSuccess = at.Wall
 	p.status.ConsecutiveFailures = 0
 	p.status.Reason = ""
@@ -92,7 +92,7 @@ func (p *probe) succeed(at Reading) {
 }
 
 func (p *probe) fail(at Reading, interval time.Duration, reason string) {
-	p.status.State = storage.StateDown
+	p.status.State = metric.StateDown
 	p.status.ConsecutiveFailures++
 	p.status.Reason = reason
 	p.retryAt = at.Mono + backoff(interval, p.status.ConsecutiveFailures)

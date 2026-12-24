@@ -33,6 +33,12 @@ type fileConfig struct {
 		Path      *string `yaml:"path"`
 		Retention *string `yaml:"retention"`
 	} `yaml:"storage"`
+	Ingest struct {
+		Listen  *string  `yaml:"listen"`
+		Hosts   []string `yaml:"hosts"`
+		TLSCert *string  `yaml:"tls_cert"`
+		TLSKey  *string  `yaml:"tls_key"`
+	} `yaml:"ingest"`
 	Alerts struct {
 		Rules *[]fileRule `yaml:"rules"` // 비우면 nil, []면 빈 목록이다
 	} `yaml:"alerts"`
@@ -42,6 +48,7 @@ type fileConfig struct {
 // 문자열로 받는다.
 type fileRule struct {
 	Name      string  `yaml:"name"`
+	Host      string  `yaml:"host"`
 	Metric    string  `yaml:"metric"`
 	Label     string  `yaml:"label"`
 	When      *string `yaml:"when"`

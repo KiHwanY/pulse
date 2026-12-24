@@ -5,14 +5,15 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"sync"
 	"syscall"
 	"time"
 )
 
 const (
-	queueCapacity  = 60
-	maxQueued      = 3 // 이보다 많이 밀리면 저장이 늦은 것이다
+	queueCapacity  = 60 // 호스트마다 따로 센다
+	delayedCycles  = 3  // 배치가 이 주기 수보다 오래 기다리면 저장이 늦은 것이다
 	minRetryDelay  = time.Second
 	maxRetryDelay  = time.Minute
 	finalFlushTime = 5 * time.Second
@@ -23,19 +24,10 @@ const (
 	maxClockDrift    = time.Minute
 )
 
-// State는 수집이나 저장의 현재 상태다.
-type State string
-
-// 가능한 상태다.
-const (
-	StateUnknown State = "unknown" // 아직 시도하지 않음
-	StateUp      State = "up"
-	StateDown    State = "down"
-)
-
 // WriterOptions는 Writer의 설정이다.
 type WriterOptions struct {
 	Retention time.Duration // 0이면 삭제하지 않는다
+	Interval  time.Duration // 이 서버의 수집 주기. 저장이 늦는지 판단하는 기준이다
 	Read      func() (wall time.Time, mono time.Duration)
 	Logger    *slog.Logger
 }
@@ -48,12 +40,17 @@ type WriterStatus struct {
 	Reason              string // "", "disk_full", "error"
 	Queued              int
 	Dropped             int // 대기열이 넘쳐 버린 배치 수
-	Stats               Stats
+	// 저장이 실패를 알리지 않고 멈췄다. 디스크가 응답하지 않으면 저장 호출이
+	// 돌아오지 않아 상태가 up으로 남는다.
+	Delayed bool
+	Stats   Stats
 }
 
-// Delayed는 저장이 실패를 알리지 않고 멈췄는지 알려준다. 디스크가 응답하지
-// 않으면 저장 호출이 돌아오지 않아 상태가 up으로 남는다.
-func (s WriterStatus) Delayed() bool { return s.State != StateDown && s.Queued > maxQueued }
+// queued는 저장을 기다리는 배치다.
+type queued struct {
+	batch Batch
+	since time.Duration // 받은 시각(단조 시계)
+}
 
 // Writer는 배치를 대기열에 받아 고루틴 하나에서 저장한다. 저장이 느리거나
 // 실패해도 수집은 막히지 않는다.
@@ -62,31 +59,36 @@ type Writer struct {
 	opts   WriterOptions
 	wake   chan struct{}
 	clock  clockCheck
-	warned bool // 시계열 상한 경고를 이미 남겼는지
+	warned map[string]bool // 버린 샘플의 경고를 이미 남긴 호스트
 
 	alertsFailed bool // 알림 상태 저장이 실패하고 있다
 
 	mu       sync.Mutex
-	queue    []Batch
-	inflight int // queue 앞쪽에서 지금 저장 중인 배치 수
-	evicted  int // 저장 중에 밀려난 배치 수. 저장이 실패하면 버린 것이 된다
-	latest   Batch
-	alerts   []byte // 아직 저장하지 못한 알림 상태
+	queue    []queued             // 받은 순서. 모든 호스트의 배치가 섞여 있다
+	waiting  map[string]int       // 호스트별 대기 배치 수
+	savedAt  map[string]time.Time // 호스트별 마지막 저장 성공
+	inflight int                  // queue 앞쪽에서 지금 저장 중인 배치 수
+	evicted  int                  // 저장 중에 밀려난 배치 수. 저장이 실패하면 버린 것이 된다
+	alerts   []byte               // 아직 저장하지 못한 알림 상태
 	status   WriterStatus
 }
 
 // NewWriter는 Writer를 만든다. Run을 불러야 저장을 시작한다.
 func NewWriter(s Store, o WriterOptions) *Writer {
 	return &Writer{
-		store:  s,
-		opts:   o,
-		wake:   make(chan struct{}, 1),
-		status: WriterStatus{State: StateUnknown},
+		store:   s,
+		opts:    o,
+		wake:    make(chan struct{}, 1),
+		waiting: map[string]int{},
+		savedAt: map[string]time.Time{},
+		warned:  map[string]bool{},
+		status:  WriterStatus{State: StateUnknown},
 	}
 }
 
-// Enqueue는 배치를 대기열에 넣고 바로 돌아온다. 가득 차면 가장 오래된 배치를
-// 버린다. 저장할 수 없는 배치는 묶음 전체를 막지 않도록 여기서 거른다.
+// Enqueue는 배치를 대기열에 넣고 바로 돌아온다. 그 호스트의 자리가 없으면 그
+// 호스트의 가장 오래된 배치를 버린다. 저장할 수 없는 배치는 묶음 전체를 막지
+// 않도록 여기서 거른다.
 func (w *Writer) Enqueue(b Batch) {
 	if !validBatch(b) {
 		w.opts.Logger.Warn("batch rejected: invalid host or time")
@@ -95,24 +97,57 @@ func (w *Writer) Enqueue(b Batch) {
 
 	w.mu.Lock()
 	firstDrop := false
-	if len(w.queue) >= queueCapacity {
-		w.queue = w.queue[1:]
-		if w.inflight > 0 {
-			w.inflight--
-			w.evicted++
-		} else {
-			firstDrop = w.status.Dropped == 0
-			w.status.Dropped++
-		}
+	if w.waiting[b.Host] >= queueCapacity {
+		firstDrop = w.evict(b.Host)
 	}
-	w.queue = append(w.queue, b)
-	w.latest = b
+	w.push(b)
 	w.mu.Unlock()
 
 	if firstDrop {
 		w.opts.Logger.Warn("write queue is full, dropping oldest batches", slog.Int("capacity", queueCapacity))
 	}
 	w.signal()
+}
+
+// Offer는 배치를 모두 대기열에 넣는다. 어느 호스트든 자리가 모자라면 하나도
+// 넣지 않고 false를 반환한다. 보낸 쪽이 들고 있다가 다시 보낼 수 있을 때 쓴다.
+func (w *Writer) Offer(batches []Batch) bool {
+	w.mu.Lock()
+	need := map[string]int{}
+	for _, b := range batches {
+		need[b.Host]++
+		if !validBatch(b) || w.waiting[b.Host]+need[b.Host] > queueCapacity {
+			w.mu.Unlock()
+			return false
+		}
+	}
+	for _, b := range batches {
+		w.push(b)
+	}
+	w.mu.Unlock()
+	w.signal()
+	return true
+}
+
+// push와 evict는 mu를 잡고 부른다.
+func (w *Writer) push(b Batch) {
+	_, mono := w.opts.Read()
+	w.queue = append(w.queue, queued{b, mono})
+	w.waiting[b.Host]++
+}
+
+// evict는 호스트의 가장 오래된 배치를 뺀다. 처음으로 버린 것이면 true다.
+func (w *Writer) evict(host string) (first bool) {
+	i := slices.IndexFunc(w.queue, func(q queued) bool { return q.batch.Host == host })
+	w.queue = slices.Delete(w.queue, i, i+1)
+	w.waiting[host]--
+	if i < w.inflight {
+		w.inflight--
+		w.evicted++
+		return false
+	}
+	w.status.Dropped++
+	return w.status.Dropped == 1
 }
 
 func (w *Writer) signal() {
@@ -131,21 +166,22 @@ func (w *Writer) SaveAlerts(state []byte) {
 	w.signal()
 }
 
-// Latest는 마지막으로 받아들인 배치를 반환한다. 저장이 실패해도 갱신된다.
-// Samples는 넘긴 쪽과 함께 쓰는 슬라이스이므로 양쪽 모두 고치면 안 된다.
-func (w *Writer) Latest() (Batch, bool) {
+// SavedAt은 호스트의 배치를 마지막으로 저장한 시각이다. 없으면 zero다.
+func (w *Writer) SavedAt(host string) time.Time {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	return w.latest, !w.latest.At.IsZero()
+	return w.savedAt[host]
 }
 
 // Status는 현재 저장 상태의 복사본을 반환한다. 데이터베이스를 건드리지 않아
 // 저장이 멈춰 있어도 바로 돌아온다.
 func (w *Writer) Status() WriterStatus {
+	_, mono := w.opts.Read()
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	status := w.status
 	status.Queued = len(w.queue)
+	status.Delayed = status.State != StateDown && len(w.queue) > 0 && mono-w.queue[0].since > delayedCycles*w.opts.Interval
 	return status
 }
 
@@ -229,7 +265,10 @@ func (w *Writer) flushAlerts(ctx context.Context) {
 // 대기열에 그대로 남는다. 같은 시각은 덮어쓰므로 다시 저장해도 중복되지 않는다.
 func (w *Writer) flush(ctx context.Context) error {
 	w.mu.Lock()
-	batches := append([]Batch(nil), w.queue...)
+	batches := make([]Batch, 0, len(w.queue))
+	for _, q := range w.queue {
+		batches = append(batches, q.batch)
+	}
 	w.inflight = len(batches)
 	w.mu.Unlock()
 	if len(batches) == 0 {
@@ -242,7 +281,14 @@ func (w *Writer) flush(ctx context.Context) error {
 	w.mu.Lock()
 	before := w.status.State
 	if err == nil {
-		w.queue = w.queue[w.inflight:]
+		for _, q := range w.queue[:w.inflight] {
+			w.waiting[q.batch.Host]--
+		}
+		// 남은 것을 새로 담아 저장한 배치의 메모리를 놓아준다.
+		w.queue = slices.Clone(w.queue[w.inflight:])
+		for _, b := range batches {
+			w.savedAt[b.Host] = wall
+		}
 		w.status.State = StateUp
 		w.status.LastSuccess = wall
 		w.status.ConsecutiveFailures = 0
@@ -262,9 +308,11 @@ func (w *Writer) flush(ctx context.Context) error {
 	case err == nil && before == StateDown:
 		w.opts.Logger.Info("storage recovered", slog.Int("batches", len(batches)))
 	}
-	if result.Dropped > 0 && !w.warned {
-		w.warned = true
-		w.opts.Logger.Warn("samples dropped: too many series or invalid names or values", slog.Int("samples", result.Dropped))
+	for host, n := range result.Dropped {
+		if !w.warned[host] {
+			w.warned[host] = true
+			w.opts.Logger.Warn("samples dropped: too many series or invalid names or values", slog.String("host", host), slog.Int("samples", n))
+		}
 	}
 	return err
 }

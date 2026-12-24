@@ -40,13 +40,13 @@ func parse(args []string) (options, error) {
 	flags.StringVar(&o.db, "db", "", "새로 만들 데이터베이스 경로 (필수)")
 	flags.StringVar(&o.host, "host", "qa", "호스트 이름")
 	flags.IntVar(&o.days, "days", 1, "일수 (1~14)")
-	flags.IntVar(&o.series, "series", 50, "시계열 수 (1~4096)")
+	flags.IntVar(&o.series, "series", 50, "시계열 수 (1~256)")
 	flags.DurationVar(&o.interval, "interval", 10*time.Second, "수집 주기 (1시간의 약수, 정수 초)")
 	flags.StringVar(&end, "end", "", "마지막 시각, RFC 3339 (기본: 현재)")
 	if err := flags.Parse(args); err != nil {
 		return o, err
 	}
-	if o.db == "" || o.host == "" || o.days < 1 || o.days > 14 || o.series < 1 || o.series > 4096 {
+	if o.db == "" || o.host == "" || o.days < 1 || o.days > 14 || o.series < 1 || o.series > 256 {
 		return o, errors.New("invalid -db, -host, -days or -series")
 	}
 	if o.interval < time.Second || o.interval%time.Second != 0 || time.Hour%o.interval != 0 {

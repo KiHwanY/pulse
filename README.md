@@ -1,8 +1,8 @@
 # Pulse
 
-단일 Go 바이너리로 실행하는 경량 셀프호스팅 서버·Docker 모니터링 도구입니다. 실시간 대시보드와 텔레그램 알림을 제공합니다.
+Go 바이너리 하나로 실행하는 경량 셀프호스팅 서버·Docker 모니터링 도구입니다. 실시간 대시보드와 텔레그램 알림을 제공합니다.
 
-> **개발 중입니다.** 지금은 서버 한 대의 지표를 수집·저장하고 실시간 대시보드로 보며, 문제가 생기면 텔레그램으로 알림을 받을 수 있습니다.
+> **개발 중입니다.** 지금은 여러 서버의 지표를 한곳에 모아 실시간 대시보드로 보며, 문제가 생기면 텔레그램으로 알림을 받을 수 있습니다.
 
 ## 진행 상황
 
@@ -12,7 +12,7 @@
 | 1. 단일 호스트 수집·저장 | CPU·메모리·디스크·네트워크 수집, 저장, 조회 API | 완료 |
 | 2. 대시보드 | 차트, 실시간 갱신, 기간 선택 | 완료 |
 | 3. 알림 | 임계값 규칙, 텔레그램 알림·복구 알림 | 완료 |
-| 4. 다중 호스트 | 에이전트 분리, 토큰 인증, 호스트 상태 | 설계 완료, 구현 중 |
+| 4. 다중 호스트 | 에이전트 분리, 토큰 인증, 호스트 상태 | 완료 |
 | 5. 컨테이너·보존 | Docker 지표, 다운샘플링 | 예정 |
 | 6. 배포·운영 | systemd, Dockerfile, 대시보드 인증 | 예정 |
 
@@ -26,10 +26,13 @@
   - 차트에는 선택한 디스크와 네트워크를 하나씩 표시. 좁은 화면과 다크 모드 지원
   - 실시간 연결은 전체 4개까지. 탭을 더 열면 `지금 갱신` 버튼으로 갱신
 - CPU·메모리·디스크가 기준을 넘거나 수집·저장이 실패하면 텔레그램으로 경고, 정상으로 돌아오면 복구 알림. 대시보드에도 진행 중인 경고를 표시
+- 다른 서버에 설치한 에이전트(`pulse-agent`)의 값을 받아 호스트별로 표시. 최대 15대
+  - 서버에 연결할 수 없으면 최근 1시간의 값을 모아 두었다가 이어서 보냄
+  - 응답 없는 호스트를 화면에 표시하고 텔레그램으로 알림
 - `/healthz`: 상태 확인. 정상이면 200과 `{"status":"ok"}`
 - YAML과 환경변수 설정, 시작 시 검증, 출력에서 토큰 마스킹
 - SIGINT·SIGTERM을 받으면 진행 중인 요청을 마치고 종료
-- 화면과 정적 파일을 포함한 단일 바이너리 (Linux amd64·arm64, macOS arm64 빌드 확인)
+- 서버와 에이전트가 각각 단일 바이너리. 화면과 정적 파일 포함 (Linux amd64·arm64, macOS arm64 빌드 확인)
 
 ## 시작하기
 
@@ -62,13 +65,72 @@ make build
 | `alerts.rules` | 없음 | 아래 참고 | 규칙 최대 20개 |
 | (환경변수 전용) | `PULSE_TELEGRAM_BOT_TOKEN` | 없음 | 텔레그램 봇 토큰 |
 | (환경변수 전용) | `PULSE_TELEGRAM_CHAT_ID` | 없음 | 알림을 받을 대화의 숫자 ID 또는 `@채널이름` |
-| (환경변수 전용) | `PULSE_AGENT_TOKEN` | 없음 | 4단계에서 사용 예정 |
+| `ingest.listen` | `PULSE_INGEST_LISTEN` | 없음(받지 않음) | 에이전트를 받을 `IP:포트`. 루프백이 아니면 인증서 필수 |
+| `ingest.hosts` | 없음 | 없음 | 받을 호스트 이름 1~15개. 이 서버의 이름은 제외 |
+| `ingest.tls_cert`, `ingest.tls_key` | `PULSE_INGEST_TLS_CERT`, `PULSE_INGEST_TLS_KEY` | 없음 | 인증서와 키의 PEM 파일 경로 |
+| (환경변수 전용) | `PULSE_AGENT_TOKEN` | 없음 | 에이전트와 함께 쓰는 32~256자 토큰. `ingest.listen` 이 있으면 필수 |
 
 - `storage.retention` 을 줄이면 기간을 넘긴 데이터가 시작 후 약 1시간 뒤부터 차례로 삭제되며 되돌릴 수 없습니다.
 - `collector.host` 를 바꾸면 새 이름으로 저장됩니다. 이전 데이터는 이전 이름으로 조회합니다.
 - 다른 위치의 설정 파일은 `-config <경로>` 또는 `PULSE_CONFIG` 로 지정합니다.
 - `./bin/pulse-server -print-config` 는 토큰을 가린 최종 설정을 출력합니다.
 - 서버는 `.env` 를 직접 읽지 않습니다. `make dev` 로 실행할 때만 환경변수로 불러옵니다.
+
+## 다른 서버 추가하기
+
+지켜볼 서버마다 `pulse-agent` 를 실행합니다. 에이전트가 서버로 접속하므로 지켜볼 서버에는 포트를 열지 않습니다.
+
+1. 토큰을 만들어 서버의 `.env` 에 `PULSE_AGENT_TOKEN` 으로 적습니다. 모든 에이전트가 같은 토큰을 씁니다.
+
+   ```bash
+   openssl rand -hex 32
+   ```
+
+2. 서버의 `pulse.yaml` 에 받을 주소와 호스트 이름을 적고, 토큰을 환경변수로 넣어 다시 시작합니다. 목록에 없는 이름은 거부합니다.
+
+   ```yaml
+   ingest:
+     listen: 0.0.0.0:8081
+     hosts: [web-1, db-1]
+     tls_cert: /etc/pulse/cert.pem
+     tls_key: /etc/pulse/key.pem
+   ```
+
+3. 지켜볼 서버에 `bin/pulse-agent` 를 복사하고 환경변수를 넣어 실행합니다. Linux용은 `CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o pulse-agent ./cmd/pulse-agent` 로 만듭니다.
+
+| 환경변수 | 기본값 | 내용 |
+| --- | --- | --- |
+| `PULSE_SERVER_URL` | 필수 | `https://호스트[:포트]`. `http://` 는 루프백 IP만 |
+| `PULSE_AGENT_TOKEN` | 필수 | 서버와 같은 토큰 |
+| `PULSE_HOST_NAME` | 시스템 호스트 이름 | 서버의 `ingest.hosts` 에 적은 이름. `-print-config` 로 확인 |
+| `PULSE_COLLECT_INTERVAL` | `10s` | 서버와 달라도 됨 |
+| `PULSE_LOG_LEVEL`, `PULSE_LOG_FORMAT` | `info`, `text` | 서버와 같음 |
+
+- 사설 인증서는 에이전트에 `SSL_CERT_FILE` 로 발급자의 인증서를 지정합니다. 검증을 끄는 설정은 없습니다. 서버의 인증서 파일을 갱신하면 1분 안에 새로 읽으며 재시작할 필요가 없습니다.
+- 8081 포트는 방화벽에서 에이전트의 IP에만 여는 것을 권합니다.
+- 토큰을 가진 쪽은 목록의 어떤 이름으로도 값을 보낼 수 있습니다. 에이전트를 설치한 서버가 침해되면 토큰을 바꾸세요.
+- 호스트를 빼려면 `ingest.hosts` 에서 지우고 다시 시작합니다. 저장된 값은 보존 기간이 지나면 삭제됩니다.
+- 데이터는 7일에 시계열당 약 1 MB입니다. 6대면 약 300 MB(호스트당 시계열 50개), 최대인 16대면 약 1.4 GB(85개)로 추정합니다.
+- 두 서버의 시계가 60초 넘게 다르면 값을 저장하지 않고 화면에 표시합니다. NTP를 켜 두세요. 모든 호스트에 시계 문구가 나오면 Pulse 서버의 시계를 확인하세요.
+- 새 버전으로 바꿀 때는 서버를 먼저 바꾸고 에이전트를 바꿉니다.
+
+인증서가 없으면 서버의 `ingest.listen` 을 `127.0.0.1:8081` 로 두고 다음 중 하나를 씁니다.
+
+- **SSH 터널**: 지켜볼 서버에서 아래 명령을 계속 켜 두고 `PULSE_SERVER_URL=http://127.0.0.1:8081` 로 실행합니다.
+
+  ```bash
+  ssh -N -L 127.0.0.1:8081:127.0.0.1:8081 user@server
+  ```
+
+- **리버스 프록시**: 인증서를 가진 프록시가 8081로 넘깁니다. Caddy의 예입니다.
+
+  ```text
+  pulse.example.com {
+  	reverse_proxy 127.0.0.1:8081
+  }
+  ```
+
+  **프록시로 8080(대시보드)을 넘기지 마세요.** 대시보드에는 아직 인증이 없습니다.
 
 ## 텔레그램 알림
 
@@ -99,6 +161,7 @@ make build
 | --- | --- | --- |
 | `name` | 필수 | 알림에 나오는 이름. 겹치면 안 됨 |
 | `metric` | 필수 | `/api/v1/series` 에 나오는 지표 이름 |
+| `host` | 전체 | 이 호스트에만 적용. 이 서버나 `ingest.hosts` 의 이름 |
 | `label` | 전체 | 마운트 경로나 네트워크 이름. 비우면 각각 따로 감시 |
 | `when` | `above` | `above`(이상), `below`(이하) |
 | `threshold` | 필수 | 기준. 단위는 %, 바이트, 바이트/초 |
@@ -106,15 +169,17 @@ make build
 | `cooldown` | `4h` | 경고가 계속될 때 다시 알리는 간격 |
 
 - 수집이나 저장이 5분 넘게 실패하면 규칙과 관계없이 알립니다.
-- 텔레그램에 연결할 수 없으면 최대 100건까지 모아 두었다가 보냅니다. 정상적으로 재시작하면 같은 경고를 다시 보내지 않습니다.
-- **서버가 꺼지거나 네트워크가 끊기면 알림이 오지 않습니다.** Pulse가 자기 서버 안에서 돌기 때문입니다. 다른 서버에서 감시하는 기능은 4단계에서 만듭니다.
+- 다른 호스트의 보고가 끊기면 약 2분 30초 뒤 `호스트 응답 없음` 을 알립니다. 그동안 그 호스트의 다른 알림은 보내지 않습니다.
+- 텔레그램에 연결할 수 없으면 최대 500건까지 모아 두었다가 보냅니다. 정상적으로 재시작하면 같은 경고를 다시 보내지 않습니다.
+- **Pulse 서버가 꺼지거나 그 네트워크가 끊기면 알림이 오지 않습니다.** 중요한 서버와는 다른 곳에 두세요.
 - 호스트 이름, 마운트 경로, 지표 값이 텔레그램 서버로 전송됩니다.
 
 ## 조회 API
 
 | 경로 | 내용 |
 | --- | --- |
-| `GET /api/v1/status` | 수집 항목과 저장의 현재 상태 |
+| `GET /api/v1/hosts` | 호스트 목록과 상태 |
+| `GET /api/v1/status` | 수집 항목과 저장의 현재 상태 (`host` 로 선택, 기본은 이 서버) |
 | `GET /api/v1/series` | 저장된 지표 목록 (`host` 로 거르기) |
 | `GET /api/v1/query` | 지표의 구간별 평균·최소·최대 |
 
@@ -126,7 +191,7 @@ curl 'http://localhost:8080/api/v1/query?metric=cpu.usage_percent'
 
 ## 보안
 
-대시보드 인증이 아직 없어 외부 주소로는 실행되지 않습니다. 원격 서버의 화면은 SSH 터널로 봅니다. `Host` 헤더가 `localhost` 나 루프백 주소가 아닌 요청은 거부합니다.
+대시보드 인증이 아직 없어 외부 주소로는 실행되지 않습니다. 에이전트를 받는 포트는 따로 열리며 화면과 조회 API를 제공하지 않습니다. 원격 서버의 화면은 SSH 터널로 봅니다. `Host` 헤더가 `localhost` 나 루프백 주소가 아닌 요청은 거부합니다.
 
 ```bash
 ssh -L 8080:127.0.0.1:8080 user@server
@@ -144,7 +209,7 @@ ssh -L 8080:127.0.0.1:8080 user@server
 | `make lint` | `go vet` 과 golangci-lint |
 | `make generate` | `.templ` 에서 Go 코드 생성 |
 | `make generate-check` | 생성된 코드가 최신인지 확인 |
-| `make build` | `bin/pulse-server` 빌드 |
+| `make build` | `bin/pulse-server`, `bin/pulse-agent` 빌드 |
 
 기술 스택: Go, [templ](https://templ.guide), [HTMX](https://htmx.org), [bbolt](https://github.com/etcd-io/bbolt), [gopsutil](https://github.com/shirou/gopsutil), [uPlot](https://github.com/leeoniya/uPlot). 포함한 웹 파일의 버전과 라이선스는 [web/static](web/static/README.md)에 있습니다.
 
@@ -156,5 +221,5 @@ ssh -L 8080:127.0.0.1:8080 user@server
 - [1단계 설계](docs/stages/stage-1.md)와 [QA 보고서](docs/qa/stage-1-report.md)
 - [2단계 설계](docs/stages/stage-2.md)와 [QA 보고서](docs/qa/stage-2-report.md)
 - [3단계 설계](docs/stages/stage-3.md)와 [QA 보고서](docs/qa/stage-3-report.md)
-- [4단계 설계](docs/stages/stage-4.md)
+- [4단계 설계](docs/stages/stage-4.md)와 [QA 보고서](docs/qa/stage-4-report.md)
 - [개발 규칙](CLAUDE.md)

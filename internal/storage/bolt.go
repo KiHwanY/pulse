@@ -20,11 +20,15 @@ import (
 
 	"go.etcd.io/bbolt"
 	bolterrors "go.etcd.io/bbolt/errors"
+
+	"github.com/KiHwanY/pulse/internal/metric"
 )
 
 const (
 	lockTimeout = time.Second
 	maxSeries   = 4096
+	// 한 호스트가 라벨을 계속 바꿔도 다른 호스트의 새 시계열을 막지 못하게 한다.
+	maxHostSeries = 256
 )
 
 // Bolt는 파일 하나에 저장하는 Store 구현이다.
@@ -163,7 +167,7 @@ func (b *Bolt) reloadNames() error {
 }
 
 func validBatch(b Batch) bool {
-	return b.Host != "" && utf8.ValidString(b.Host) && ValidTime(b.At)
+	return b.Host != "" && utf8.ValidString(b.Host) && metric.ValidTime(b.At)
 }
 
 // Append는 Store를 구현한다.
@@ -217,7 +221,8 @@ type appender struct {
 	hosts, series, recent *bbolt.Bucket
 	newHosts              map[string]uint32
 	newSeries             map[SeriesKey]uint32
-	dropped               int
+	perHost               map[string]int // 호스트별 시계열 수. 새 시계열이 생길 때만 센다
+	dropped               map[string]int // 호스트별
 }
 
 func (b *Bolt) newAppender(tx *bbolt.Tx) *appender {
@@ -228,6 +233,7 @@ func (b *Bolt) newAppender(tx *bbolt.Tx) *appender {
 		recent:    tx.Bucket([]byte(bucketRecent)),
 		newHosts:  map[string]uint32{},
 		newSeries: map[SeriesKey]uint32{},
+		dropped:   map[string]int{},
 	}
 	// 키가 늘어나는 순서로만 들어오므로 페이지를 꽉 채운다.
 	a.recent.FillPercent = 1.0
@@ -239,7 +245,7 @@ func (a *appender) add(batch Batch) error {
 	for _, s := range batch.Samples {
 		// UTF-8이 아닌 이름은 JSON으로 저장하면 바뀌어 다시 찾을 수 없다.
 		if math.IsNaN(s.Value) || math.IsInf(s.Value, 0) || !utf8.ValidString(s.Metric) || !utf8.ValidString(s.Label) {
-			a.dropped++
+			a.dropped[batch.Host]++
 			continue
 		}
 		id, ok, err := a.seriesID(SeriesKey{batch.Host, s.Metric, s.Label})
@@ -247,7 +253,7 @@ func (a *appender) add(batch Batch) error {
 			return err
 		}
 		if !ok {
-			a.dropped++
+			a.dropped[batch.Host]++
 			continue
 		}
 		values[id] = s.Value
@@ -298,7 +304,13 @@ func (a *appender) seriesID(key SeriesKey) (id uint32, ok bool, err error) {
 	if id, ok := a.newSeries[key]; ok {
 		return id, true, nil
 	}
-	if len(a.names.series)+len(a.newSeries) >= maxSeries {
+	if a.perHost == nil {
+		a.perHost = map[string]int{}
+		for k := range a.names.series {
+			a.perHost[k.Host]++
+		}
+	}
+	if len(a.names.series)+len(a.newSeries) >= maxSeries || a.perHost[key.Host] >= maxHostSeries {
 		return 0, false, nil
 	}
 	hostID, err := a.hostID(key.Host)
@@ -317,6 +329,7 @@ func (a *appender) seriesID(key SeriesKey) (id uint32, ok bool, err error) {
 		return 0, false, fmt.Errorf("put series: %w", err)
 	}
 	a.newSeries[key] = id
+	a.perHost[key.Host]++
 	return id, true, nil
 }
 

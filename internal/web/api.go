@@ -24,6 +24,8 @@ const (
 	maxNameLength        = 255
 )
 
+var errHostNotFound = errors.New("no such host")
+
 // paramError는 잘못된 요청이다. 입력한 값은 담지 않는다.
 type paramError struct{ parameter, message string }
 
@@ -62,6 +64,8 @@ func (h *handler) fail(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
 	case errors.As(err, &bad):
 		h.writeError(w, r, http.StatusBadRequest, "invalid_parameter", bad.parameter, bad.message)
+	case errors.Is(err, errHostNotFound):
+		h.writeError(w, r, http.StatusNotFound, "host_not_found", "host", "no such host")
 	case errors.Is(err, storage.ErrSeriesNotFound):
 		h.writeError(w, r, http.StatusNotFound, "series_not_found", "", "no such series")
 	case r.Context().Err() != nil:
@@ -112,7 +116,10 @@ func parseParams(rawQuery string, allowed ...string) (map[string]string, error) 
 	return params, nil
 }
 
-func parseQuery(rawQuery, defaultHost string, now time.Time, interval time.Duration) (storage.Query, error) {
+// parseQuery는 step을 그 호스트의 수집 주기에 맞춘다. 더 잘게 나누면 점 사이가
+// 모두 비어 보인다. 목록에서 뺀 호스트의 지난 값도 조회할 수 있으며 이 서버의
+// 주기를 쓴다.
+func parseQuery(rawQuery string, now time.Time, data StatusData) (storage.Query, error) {
 	params, err := parseParams(rawQuery, "metric", "label", "host", "from", "to", "step")
 	if err != nil {
 		return storage.Query{}, err
@@ -122,7 +129,11 @@ func parseQuery(rawQuery, defaultHost string, now time.Time, interval time.Durat
 		return q, paramError{"metric", "is required"}
 	}
 	if q.Key.Host == "" {
-		q.Key.Host = defaultHost
+		q.Key.Host = data.Hosts[0].Name
+	}
+	interval := data.Hosts[0].Interval
+	if host, err := data.host(q.Key.Host); err == nil {
+		interval = host.Interval
 	}
 	for name, value := range map[string]string{"metric": q.Key.Metric, "label": q.Key.Label, "host": q.Key.Host} {
 		if len(value) > maxNameLength {
@@ -220,7 +231,7 @@ type queryResponse struct {
 }
 
 func (h *handler) apiQuery(ctx context.Context, w http.ResponseWriter, r *http.Request) error {
-	q, err := parseQuery(r.URL.RawQuery, h.Host, h.Now(), h.Interval)
+	q, err := parseQuery(r.URL.RawQuery, h.Now(), h.Status())
 	if err != nil {
 		return err
 	}
@@ -308,25 +319,57 @@ type storageItem struct {
 }
 
 func (h *handler) apiStatus(w http.ResponseWriter, r *http.Request) {
-	if _, err := parseParams(r.URL.RawQuery); err != nil {
+	data := h.Status()
+	name, err := parseHost(r.URL.RawQuery, data)
+	if err != nil {
 		h.fail(w, r, err)
 		return
 	}
-	data := h.Status()
+	host, err := data.host(name)
+	if err != nil {
+		h.fail(w, r, err)
+		return
+	}
 	s := data.Storage
 	out := statusResponse{
-		Host: h.Host, Interval: int64(h.Interval / time.Second), Collectors: make([]collectorItem, 0, len(data.Collectors)),
+		Host: host.Name, Interval: int64(host.Interval / time.Second), Collectors: make([]collectorItem, 0, len(host.Collectors)),
 		Storage: storageItem{
 			State: s.State, LastSuccess: optionalTime(s.LastSuccess), Failures: s.ConsecutiveFailures, Reason: s.Reason,
 			Queued: s.Queued, Dropped: s.Dropped, FileBytes: s.Stats.FileBytes, Series: s.Stats.Series,
 		},
 	}
-	for _, c := range data.Collectors {
+	for _, c := range host.Collectors {
 		out.Collectors = append(out.Collectors, collectorItem{
 			c.Name, c.State, optionalTime(c.LastAttempt), optionalTime(c.LastSuccess), c.ConsecutiveFailures, c.Reason,
 		})
 	}
 	h.writeJSON(w, r, http.StatusOK, out)
+}
+
+type hostItem struct {
+	Name     string        `json:"name"`
+	Local    bool          `json:"local"`
+	State    storage.State `json:"state"`
+	Interval int64         `json:"interval_seconds"`
+	LastSeen *time.Time    `json:"last_seen"` // 이 서버는 보고를 받지 않으므로 null
+	Skew     int64         `json:"clock_skew_seconds"`
+	Conflict bool          `json:"name_conflict"`
+}
+
+func (h *handler) apiHosts(w http.ResponseWriter, r *http.Request) {
+	if _, err := parseParams(r.URL.RawQuery); err != nil {
+		h.fail(w, r, err)
+		return
+	}
+	data := h.Status()
+	items := make([]hostItem, 0, len(data.Hosts))
+	for _, s := range data.Hosts {
+		items = append(items, hostItem{
+			s.Name, s.Local, s.State, int64(s.Interval / time.Second), optionalTime(s.LastSeen),
+			int64(s.Skew.Round(time.Second) / time.Second), s.Conflict,
+		})
+	}
+	h.writeJSON(w, r, http.StatusOK, map[string]any{"hosts": items})
 }
 
 // optionalTime은 zero 시각을 null로 바꾸고, 나머지는 초 단위로 내린다.

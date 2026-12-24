@@ -14,7 +14,7 @@ import (
 	"github.com/a-h/templ"
 
 	"github.com/KiHwanY/pulse/internal/alert"
-	"github.com/KiHwanY/pulse/internal/collector"
+	"github.com/KiHwanY/pulse/internal/hosts"
 	"github.com/KiHwanY/pulse/internal/storage"
 )
 
@@ -26,10 +26,23 @@ type Store interface {
 
 // StatusData는 수집과 저장의 현재 상태다.
 type StatusData struct {
-	Collectors []collector.ProbeStatus
-	Storage    storage.WriterStatus
-	Latest     storage.Batch // 마지막으로 수집한 값. 없으면 At이 zero
-	Alerts     alert.Status
+	Hosts   []hosts.Status // 이 서버가 처음. 비어 있지 않고 목록은 바뀌지 않는다
+	Storage storage.WriterStatus
+	SavedAt map[string]time.Time // 호스트별 마지막 저장. 없으면 zero
+	Alerts  alert.Status
+}
+
+// host는 이름이 비어 있으면 이 서버를, 목록에 없으면 에러를 반환한다.
+func (d StatusData) host(name string) (hosts.Status, error) {
+	if name == "" {
+		return d.Hosts[0], nil
+	}
+	for _, h := range d.Hosts {
+		if h.Name == name {
+			return h, nil
+		}
+	}
+	return hosts.Status{}, errHostNotFound
 }
 
 // Deps는 핸들러가 쓰는 의존성이다. 모든 항목이 필수다.
@@ -40,8 +53,6 @@ type Deps struct {
 	Now      func() time.Time // 현재 시각
 	Store    Store
 	Status   func() StatusData
-	Host     string          // 이 서버의 호스트 이름. 조회의 기본값
-	Interval time.Duration   // 수집 주기
 	Done     <-chan struct{} // 닫히면 실시간 연결을 끝낸다
 }
 
@@ -56,7 +67,7 @@ type handler struct {
 // 시점부터 센다.
 func NewHandler(d Deps) (http.Handler, error) {
 	if d.Logger == nil || d.Static == nil || d.Location == nil || d.Now == nil ||
-		d.Store == nil || d.Status == nil || d.Host == "" || d.Interval <= 0 || d.Done == nil {
+		d.Store == nil || d.Status == nil || d.Done == nil {
 		return nil, errors.New("web: all dependencies are required")
 	}
 	h := &handler{
@@ -74,6 +85,7 @@ func NewHandler(d Deps) (http.Handler, error) {
 	mux.HandleFunc("GET /api/v1/query", h.limitQueries(h.apiQuery))
 	mux.HandleFunc("GET /api/v1/series", h.limitQueries(h.apiSeries))
 	mux.HandleFunc("GET /api/v1/status", h.apiStatus)
+	mux.HandleFunc("GET /api/v1/hosts", h.apiHosts)
 	mux.Handle("GET /static/", http.StripPrefix("/static/", withoutListing(http.FileServerFS(d.Static))))
 	return securityHeaders(requireLocalHost(mux)), nil
 }
@@ -104,7 +116,32 @@ func (h *handler) healthz(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *handler) statusFragment(w http.ResponseWriter, r *http.Request) {
-	h.render(w, r, statusSection(h.statusView())) //nolint:contextcheck // templ 컴포넌트는 ctx를 Render에서 받는다
+	data := h.Status()
+	name, err := parseHost(r.URL.RawQuery, data)
+	if err != nil {
+		failPage(w, err)
+		return
+	}
+	h.render(w, r, statusSection(h.statusView(data, name))) //nolint:contextcheck // templ 컴포넌트는 ctx를 Render에서 받는다
+}
+
+// parseHost는 host 파라미터 하나만 받아 목록에 있는 이름으로 바꾼다.
+func parseHost(rawQuery string, data StatusData) (string, error) {
+	params, err := parseParams(rawQuery, "host")
+	if err != nil {
+		return "", err
+	}
+	host, err := data.host(params["host"])
+	return host.Name, err
+}
+
+// failPage는 화면 요청의 잘못된 파라미터를 알려준다. 입력한 값은 담지 않는다.
+func failPage(w http.ResponseWriter, err error) {
+	if errors.Is(err, errHostNotFound) {
+		http.Error(w, err.Error(), http.StatusNotFound)
+		return
+	}
+	http.Error(w, "invalid parameter: "+err.Error(), http.StatusBadRequest)
 }
 
 // render는 버퍼에 먼저 그린다. 중간에 실패해도 반쪽짜리 화면 대신 500을

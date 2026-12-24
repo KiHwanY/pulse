@@ -1,5 +1,7 @@
 package web
 
+import "strconv"
+
 templ indexPage(page pageView) {
 	<!DOCTYPE html>
 	<html lang="ko">
@@ -20,14 +22,21 @@ templ indexPage(page pageView) {
 			<header>
 				<h1>Pulse <span class="host">{ page.Host }</span></h1>
 				<p id="connection"></p>
-				<button id="refresh" type="button" hx-get="/fragments/status" hx-target="#status">지금 갱신</button>
+				<button id="refresh" type="button" hx-get={ page.StatusURL } hx-target="#status">지금 갱신</button>
 			</header>
 			<p id="announcer" class="visually-hidden" role="status"></p>
-			<main data-timezone={ page.Timezone } data-interval={ page.Interval } data-seconds={ page.Seconds }>
+			<main data-host={ page.Host } data-timezone={ page.Timezone } data-seconds={ page.Seconds }>
 				<noscript>
 					<p class="notice">JavaScript가 꺼져 있어 차트와 자동 갱신을 쓸 수 없습니다. 새로고침하면 현재 값이 갱신됩니다.</p>
 				</noscript>
-				<div hx-ext="sse" sse-connect="/events">
+				if len(page.Hosts) > 0 {
+					<nav class="hosts" aria-label="호스트">
+						for _, link := range page.Hosts {
+							@navLink(link)
+						}
+					</nav>
+				}
+				<div hx-ext="sse" sse-connect={ page.EventsURL }>
 					<div id="status" sse-swap="status">
 						@statusSection(page.Status)
 					</div>
@@ -36,16 +45,15 @@ templ indexPage(page pageView) {
 					<div class="controls">
 						<nav aria-label="기간">
 							for _, link := range page.Ranges {
-								if link.Current {
-									<a href={ templ.URL(link.URL) } aria-current="page">{ link.Label }</a>
-								} else {
-									<a href={ templ.URL(link.URL) }>{ link.Label }</a>
-								}
+								@navLink(link)
 							}
 						</nav>
 						if len(page.Disks)+len(page.Networks) > 0 {
 							<form method="get" action="/">
 								<input type="hidden" name="range" value={ page.Range }/>
+								if page.HostParam != "" {
+									<input type="hidden" name="host" value={ page.HostParam }/>
+								}
 								@choiceField("디스크", "disk", page.Disks)
 								@choiceField("네트워크", "net", page.Networks)
 								<button type="submit">적용</button>
@@ -71,6 +79,14 @@ templ indexPage(page pageView) {
 	</html>
 }
 
+templ navLink(link rangeLink) {
+	if link.Current {
+		<a href={ templ.URL(link.URL) } aria-current="page">{ link.Label }</a>
+	} else {
+		<a href={ templ.URL(link.URL) }>{ link.Label }</a>
+	}
+}
+
 templ choiceField(label, name string, choices []choice) {
 	if len(choices) > 0 {
 		<label>
@@ -87,14 +103,36 @@ templ choiceField(label, name string, choices []choice) {
 // statusSection은 SSE와 수동 갱신이 통째로 바꾸는 영역이다. 초점을 잃지 않도록
 // 조작할 수 있는 요소를 넣지 않는다.
 templ statusSection(s statusView) {
-	<div data-now={ s.Now } data-saved={ s.Saved } data-clock={ s.Clock } data-summary={ s.Summary }>
+	<div data-now={ s.Now } data-saved={ s.Saved } data-interval={ s.Interval } data-clock={ s.Clock } data-summary={ s.Summary }>
 		<p class="summary"><strong>{ s.Summary }</strong> <span>{ s.Age }</span></p>
 		if len(s.Alerts) > 0 {
 			<ul class="alerts" aria-label="진행 중인 경고">
 				for _, a := range s.Alerts {
 					<li><strong>{ a.Name }</strong> <span>{ a.State }</span></li>
 				}
+				if s.MoreAlerts > 0 {
+					<li>외 { strconv.Itoa(s.MoreAlerts) }건</li>
+				}
 			</ul>
+		}
+		if len(s.Hosts) > 0 {
+			<table class="hosts">
+				<caption>호스트</caption>
+				<thead>
+					<tr><th scope="col">이름</th><th scope="col">상태</th><th scope="col">CPU</th><th scope="col">메모리</th><th scope="col">디스크(최대)</th></tr>
+				</thead>
+				<tbody>
+					for _, h := range s.Hosts {
+						<tr>
+							<th scope="row">{ h.Name }</th>
+							<td>{ h.State }</td>
+							<td class="value">{ h.CPU }</td>
+							<td class="value">{ h.Memory }</td>
+							<td class="value">{ h.Disk }</td>
+						</tr>
+					}
+				</tbody>
+			</table>
 		}
 		<ul class="metrics">
 			for _, m := range s.Metrics {

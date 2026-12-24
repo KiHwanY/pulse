@@ -6,16 +6,18 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"log/slog"
 	"net"
 	"net/netip"
 	"os"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/KiHwanY/pulse/internal/alert"
+	"github.com/KiHwanY/pulse/internal/hosts"
+	"github.com/KiHwanY/pulse/internal/setting"
 )
 
 const (
@@ -24,22 +26,18 @@ const (
 	envConfig           = "PULSE_CONFIG"
 	envListen           = "PULSE_LISTEN"
 	envShutdownTimeout  = "PULSE_SHUTDOWN_TIMEOUT"
-	envLogLevel         = "PULSE_LOG_LEVEL"
-	envLogFormat        = "PULSE_LOG_FORMAT"
 	envTimezone         = "PULSE_TIMEZONE"
-	envCollectInterval  = "PULSE_COLLECT_INTERVAL"
-	envHostName         = "PULSE_HOST_NAME"
 	envStoragePath      = "PULSE_STORAGE_PATH"
 	envStorageRetention = "PULSE_STORAGE_RETENTION"
 	envTelegramBotToken = "PULSE_TELEGRAM_BOT_TOKEN"
 	envTelegramChatID   = "PULSE_TELEGRAM_CHAT_ID"
 	envTelegramAPIURL   = "PULSE_TELEGRAM_API_URL"
-	envAgentToken       = "PULSE_AGENT_TOKEN" //nolint:gosec // 토큰이 아니라 환경변수 이름이다
+	envIngestListen     = "PULSE_INGEST_LISTEN"
+	envIngestTLSCert    = "PULSE_INGEST_TLS_CERT"
+	envIngestTLSKey     = "PULSE_INGEST_TLS_KEY"
 
 	minShutdownTimeout = time.Second
 	maxShutdownTimeout = 60 * time.Second
-	minCollectInterval = 5 * time.Second
-	maxCollectInterval = 60 * time.Second
 	minRetention       = 24 * time.Hour
 	maxRetention       = 336 * time.Hour
 
@@ -47,16 +45,14 @@ const (
 	DefaultTelegramAPIURL = "https://api.telegram.org"
 )
 
-// LookupEnv는 환경변수를 읽는다. 운영에서는 os.LookupEnv를 넣는다.
-type LookupEnv func(key string) (string, bool)
-
 // Config는 검증을 마친 최종 설정이다.
 type Config struct {
 	Server    ServerConfig    `json:"server"`
-	Log       LogConfig       `json:"log"`
+	Log       setting.Log     `json:"log"`
 	Display   DisplayConfig   `json:"display"`
 	Collector CollectorConfig `json:"collector"`
 	Storage   StorageConfig   `json:"storage"`
+	Ingest    IngestConfig    `json:"ingest"`
 	Alerts    AlertsConfig    `json:"alerts"`
 	Telegram  TelegramConfig  `json:"telegram"`
 	Agent     AgentConfig     `json:"agent"`
@@ -74,26 +70,6 @@ func (c ServerConfig) MarshalJSON() ([]byte, error) {
 		Listen          string `json:"listen"`
 		ShutdownTimeout string `json:"shutdown_timeout"`
 	}{c.Listen, c.ShutdownTimeout.String()})
-}
-
-// LogConfig는 로그 설정이다.
-type LogConfig struct {
-	Level  string `json:"level"`  // debug, info, warn, error
-	Format string `json:"format"` // text, json
-}
-
-// SlogLevel은 Level을 slog.Level로 바꾼다.
-func (c LogConfig) SlogLevel() slog.Level {
-	switch c.Level {
-	case "debug":
-		return slog.LevelDebug
-	case "warn":
-		return slog.LevelWarn
-	case "error":
-		return slog.LevelError
-	default:
-		return slog.LevelInfo
-	}
 }
 
 // DisplayConfig는 화면 표시 설정이다.
@@ -130,6 +106,15 @@ func (c StorageConfig) MarshalJSON() ([]byte, error) {
 	}{c.Path, c.Retention.String()})
 }
 
+// IngestConfig는 에이전트의 보고를 받는 서버의 설정이다. Listen이 비어 있으면
+// 받지 않는다.
+type IngestConfig struct {
+	Listen  string   `json:"listen"`
+	Hosts   []string `json:"hosts"`
+	TLSCert string   `json:"tls_cert"`
+	TLSKey  string   `json:"tls_key"`
+}
+
 // AlertsConfig는 알림 규칙이다.
 type AlertsConfig struct {
 	Rules []alert.Rule `json:"rules"`
@@ -137,9 +122,9 @@ type AlertsConfig struct {
 
 // TelegramConfig는 텔레그램 설정이다. 모두 환경변수로만 받는다.
 type TelegramConfig struct {
-	BotToken Secret `json:"bot_token"`
-	ChatID   Secret `json:"chat_id"`
-	APIURL   string `json:"api_url"` // 기본값이거나 이 컴퓨터의 시험 서버다
+	BotToken setting.Secret `json:"bot_token"`
+	ChatID   setting.Secret `json:"chat_id"`
+	APIURL   string         `json:"api_url"` // 기본값이거나 이 컴퓨터의 시험 서버다
 }
 
 // Missing은 알림을 보내려면 더 설정해야 하는 환경변수의 이름이다.
@@ -156,12 +141,12 @@ func (c TelegramConfig) Missing() []string {
 
 // AgentConfig는 에이전트 통신 설정이다. 토큰은 환경변수로만 받는다.
 type AgentConfig struct {
-	Token Secret `json:"token"`
+	Token setting.Secret `json:"token"`
 }
 
 // ResolvePath는 읽을 설정 파일을 정한다. 우선순위는 플래그 > PULSE_CONFIG >
 // 현재 폴더의 pulse.yaml이다. 기본 위치에 파일이 없으면 빈 문자열을 반환한다.
-func ResolvePath(flagPath string, lookup LookupEnv) (string, error) {
+func ResolvePath(flagPath string, lookup setting.LookupEnv) (string, error) {
 	if flagPath != "" {
 		return flagPath, nil
 	}
@@ -182,7 +167,7 @@ func ResolvePath(flagPath string, lookup LookupEnv) (string, error) {
 //
 // 에러에는 키 이름만 담고 값은 담지 않는다. 토큰을 엉뚱한 항목에 적어도
 // 로그로 새지 않게 하기 위해서다.
-func Load(path string, lookup LookupEnv) (Config, error) {
+func Load(path string, lookup setting.LookupEnv) (Config, error) {
 	raw := rawConfig{
 		listen:          "127.0.0.1:8080",
 		shutdownTimeout: "10s",
@@ -216,11 +201,12 @@ type rawConfig struct {
 	hostName        string
 	storagePath     string
 	retention       string
+	ingest          IngestConfig
 	rules           *[]fileRule // nil이면 기본 규칙
-	telegramToken   Secret
-	telegramChatID  Secret
+	telegramToken   setting.Secret
+	telegramChatID  setting.Secret
 	telegramAPIURL  string
-	agentToken      Secret
+	agentToken      setting.Secret
 }
 
 func (r *rawConfig) applyFile(f fileConfig) {
@@ -233,6 +219,10 @@ func (r *rawConfig) applyFile(f fileConfig) {
 	override(&r.hostName, f.Collector.Host)
 	override(&r.storagePath, f.Storage.Path)
 	override(&r.retention, f.Storage.Retention)
+	override(&r.ingest.Listen, f.Ingest.Listen)
+	override(&r.ingest.TLSCert, f.Ingest.TLSCert)
+	override(&r.ingest.TLSKey, f.Ingest.TLSKey)
+	r.ingest.Hosts = f.Ingest.Hosts
 	r.rules = f.Alerts.Rules
 }
 
@@ -242,31 +232,34 @@ func override(dst, src *string) {
 	}
 }
 
-func (r *rawConfig) applyEnv(lookup LookupEnv) {
+func (r *rawConfig) applyEnv(lookup setting.LookupEnv) {
 	for key, dst := range map[string]*string{
-		envListen:           &r.listen,
-		envShutdownTimeout:  &r.shutdownTimeout,
-		envLogLevel:         &r.logLevel,
-		envLogFormat:        &r.logFormat,
-		envTimezone:         &r.timezone,
-		envCollectInterval:  &r.interval,
-		envHostName:         &r.hostName,
-		envStoragePath:      &r.storagePath,
-		envStorageRetention: &r.retention,
-		envTelegramAPIURL:   &r.telegramAPIURL,
+		envListen:                  &r.listen,
+		envShutdownTimeout:         &r.shutdownTimeout,
+		setting.EnvLogLevel:        &r.logLevel,
+		setting.EnvLogFormat:       &r.logFormat,
+		envTimezone:                &r.timezone,
+		setting.EnvCollectInterval: &r.interval,
+		setting.EnvHostName:        &r.hostName,
+		envStoragePath:             &r.storagePath,
+		envStorageRetention:        &r.retention,
+		envTelegramAPIURL:          &r.telegramAPIURL,
+		envIngestListen:            &r.ingest.Listen,
+		envIngestTLSCert:           &r.ingest.TLSCert,
+		envIngestTLSKey:            &r.ingest.TLSKey,
 	} {
 		if value, ok := lookup(key); ok && value != "" {
 			*dst = value
 		}
 	}
 	if value, ok := lookup(envTelegramBotToken); ok {
-		r.telegramToken = NewSecret(value)
+		r.telegramToken = setting.NewSecret(value)
 	}
 	if value, ok := lookup(envTelegramChatID); ok {
-		r.telegramChatID = NewSecret(value)
+		r.telegramChatID = setting.NewSecret(value)
 	}
-	if value, ok := lookup(envAgentToken); ok {
-		r.agentToken = NewSecret(value)
+	if value, ok := lookup(setting.EnvAgentToken); ok {
+		r.agentToken = setting.NewSecret(value)
 	}
 }
 
@@ -283,17 +276,8 @@ func (r *rawConfig) validate() (Config, error) {
 			envShutdownTimeout, minShutdownTimeout, maxShutdownTimeout))
 	}
 
-	switch r.logLevel {
-	case "debug", "info", "warn", "error":
-	default:
-		errs = append(errs, fmt.Errorf("log.level (%s): must be one of debug, info, warn, error", envLogLevel))
-	}
-
-	switch r.logFormat {
-	case "text", "json":
-	default:
-		errs = append(errs, fmt.Errorf("log.format (%s): must be one of text, json", envLogFormat))
-	}
+	log := setting.Log{Level: r.logLevel, Format: r.logFormat}
+	errs = append(errs, log.Validate()...)
 
 	// LoadLocation은 빈 문자열과 Local도 받아들이지만, 브라우저의 차트는 IANA
 	// 이름만 이해하므로 따로 거른다.
@@ -302,15 +286,14 @@ func (r *rawConfig) validate() (Config, error) {
 		errs = append(errs, fmt.Errorf("display.timezone (%s): must be a valid IANA time zone such as Asia/Seoul", envTimezone))
 	}
 
-	// 60초의 약수만 받아 수집 시각이 분 경계와 집계 간격에 맞게 한다.
-	interval, err := time.ParseDuration(r.interval)
-	if err != nil || interval < minCollectInterval || interval > maxCollectInterval || time.Minute%interval != 0 || interval%time.Second != 0 {
-		errs = append(errs, fmt.Errorf("collector.interval (%s): must be one of 5s, 6s, 10s, 12s, 15s, 20s, 30s, 60s", envCollectInterval))
+	interval, err := setting.ParseInterval(r.interval)
+	if err != nil {
+		errs = append(errs, fmt.Errorf("collector.interval (%s): %w", setting.EnvCollectInterval, err))
 	}
 
 	if r.hostName != "" {
-		if err := ValidateHostName(r.hostName); err != nil {
-			errs = append(errs, fmt.Errorf("collector.host (%s): %w", envHostName, err))
+		if err := setting.ValidateHostName(r.hostName); err != nil {
+			errs = append(errs, fmt.Errorf("collector.host (%s): %w", setting.EnvHostName, err))
 		}
 	}
 
@@ -326,19 +309,24 @@ func (r *rawConfig) validate() (Config, error) {
 	rules, ruleErrs := parseRules(r.rules, interval)
 	errs = append(errs, ruleErrs...)
 	errs = append(errs, r.validateTelegram()...)
+	errs = append(errs, r.validateIngest()...)
 
 	if len(errs) > 0 {
 		return Config{}, errors.Join(errs...)
 	}
 	return Config{
 		Server:    ServerConfig{Listen: r.listen, ShutdownTimeout: timeout},
-		Log:       LogConfig{Level: r.logLevel, Format: r.logFormat},
+		Log:       log,
 		Display:   DisplayConfig{Timezone: r.timezone, Location: location},
 		Collector: CollectorConfig{Interval: interval, Host: r.hostName},
 		Storage:   StorageConfig{Path: r.storagePath, Retention: retention},
-		Alerts:    AlertsConfig{Rules: rules},
-		Telegram:  TelegramConfig{BotToken: r.telegramToken, ChatID: r.telegramChatID, APIURL: r.telegramAPIURL},
-		Agent:     AgentConfig{Token: r.agentToken},
+		Ingest: IngestConfig{
+			Listen: r.ingest.Listen, Hosts: append([]string{}, r.ingest.Hosts...),
+			TLSCert: r.ingest.TLSCert, TLSKey: r.ingest.TLSKey,
+		},
+		Alerts:   AlertsConfig{Rules: rules},
+		Telegram: TelegramConfig{BotToken: r.telegramToken, ChatID: r.telegramChatID, APIURL: r.telegramAPIURL},
+		Agent:    AgentConfig{Token: r.agentToken},
 	}, nil
 }
 
@@ -356,7 +344,7 @@ func parseRules(raw *[]fileRule, interval time.Duration) ([]alert.Rule, []error)
 	names := map[string]bool{}
 	for i, f := range *raw {
 		rule := alert.Rule{
-			Name: f.Name, Metric: f.Metric, Label: f.Label, When: alert.Above,
+			Name: f.Name, Host: f.Host, Metric: f.Metric, Label: f.Label, When: alert.Above,
 			For:      durationOr(f.For, alert.DefaultFor),
 			Cooldown: durationOr(f.Cooldown, alert.DefaultCooldown),
 		}
@@ -403,7 +391,7 @@ func (r *rawConfig) validateTelegram() []error {
 	if r.telegramChatID.IsSet() && !validChatID(r.telegramChatID.Reveal()) {
 		errs = append(errs, fmt.Errorf("telegram.chat_id (%s): must be a chat number or @name", envTelegramChatID))
 	}
-	if r.telegramAPIURL != DefaultTelegramAPIURL && !isLoopbackURL(r.telegramAPIURL) {
+	if r.telegramAPIURL != DefaultTelegramAPIURL && !setting.IsLoopbackURL(r.telegramAPIURL) {
 		errs = append(errs, fmt.Errorf("telegram.api_url (%s): must be unset, or http://127.0.0.1:port for tests", envTelegramAPIURL))
 	}
 	return errs
@@ -417,20 +405,63 @@ func validChatID(id string) bool {
 	return err == nil && n != 0
 }
 
-// isLoopbackURL은 토큰이 이 컴퓨터를 벗어나지 않는 주소만 허용한다. 이름은
-// 다른 곳으로 해석될 수 있어 IP만 받는다.
-func isLoopbackURL(raw string) bool {
-	host, ok := strings.CutPrefix(raw, "http://")
-	addr, err := netip.ParseAddrPort(host)
-	return ok && err == nil && addr.Addr().IsLoopback() && addr.Addr().Zone() == "" && addr.Port() != 0
+// validateIngest는 이 서버의 이름을 알아야 하는 검사(목록에 자기 이름이 있는지,
+// 규칙의 host가 있는 이름인지)를 하지 않는다. 그것은 ValidateHosts가 한다.
+func (r *rawConfig) validateIngest() []error {
+	c := r.ingest
+	var errs []error
+	if (c.TLSCert == "") != (c.TLSKey == "") {
+		errs = append(errs, fmt.Errorf("ingest.tls_cert (%s), ingest.tls_key (%s): must be set together", envIngestTLSCert, envIngestTLSKey))
+	}
+	if c.Listen == "" {
+		if len(c.Hosts) > 0 {
+			errs = append(errs, fmt.Errorf("ingest.hosts: needs ingest.listen (%s)", envIngestListen))
+		}
+		return errs
+	}
+
+	addr, err := netip.ParseAddrPort(c.Listen)
+	switch {
+	case err != nil:
+		errs = append(errs, fmt.Errorf("ingest.listen (%s): must be in IP:port form", envIngestListen))
+	case !addr.Addr().Unmap().IsLoopback() && c.TLSCert == "":
+		errs = append(errs, fmt.Errorf("ingest.listen (%s): needs ingest.tls_cert and ingest.tls_key unless it is a loopback address", envIngestListen))
+	}
+	if _, port, splitErr := net.SplitHostPort(r.listen); err == nil && splitErr == nil && addr.Port() != 0 && port == strconv.Itoa(int(addr.Port())) {
+		errs = append(errs, fmt.Errorf("ingest.listen (%s): must not use the port of server.listen", envIngestListen))
+	}
+
+	if len(c.Hosts) == 0 || len(c.Hosts) > hosts.MaxNames {
+		errs = append(errs, fmt.Errorf("ingest.hosts: must have 1 to %d names", hosts.MaxNames))
+	}
+	seen := map[string]bool{}
+	for i, name := range c.Hosts {
+		if err := setting.ValidateHostName(name); err != nil {
+			errs = append(errs, fmt.Errorf("ingest.hosts[%d]: %w", i, err))
+		} else if seen[name] {
+			errs = append(errs, fmt.Errorf("ingest.hosts[%d]: is already in the list", i))
+		}
+		seen[name] = true
+	}
+
+	if err := setting.ValidateAgentToken(r.agentToken); err != nil {
+		errs = append(errs, fmt.Errorf("agent.token (%s): %w", setting.EnvAgentToken, err))
+	}
+	return errs
 }
 
-// ValidateHostName은 지표에 붙일 호스트 이름을 검사한다.
-func ValidateHostName(name string) error {
-	if !regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`).MatchString(name) {
-		return errors.New("must be 1 to 64 letters, digits, dots, underscores or hyphens")
+// ValidateHosts는 이 서버의 이름이 정해진 뒤에 할 수 있는 검사다.
+func (c Config) ValidateHosts(local string) error {
+	var errs []error
+	if i := slices.Index(c.Ingest.Hosts, local); i >= 0 {
+		errs = append(errs, fmt.Errorf("ingest.hosts[%d]: must not be the name of this server", i))
 	}
-	return nil
+	for i, rule := range c.Alerts.Rules {
+		if rule.Host != "" && rule.Host != local && !slices.Contains(c.Ingest.Hosts, rule.Host) {
+			errs = append(errs, fmt.Errorf("alerts.rules[%d].host: must be this server or one of ingest.hosts", i))
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // validateListen은 루프백 주소만 허용한다. 대시보드 인증이 생기는 6단계까지

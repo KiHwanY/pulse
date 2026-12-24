@@ -7,7 +7,6 @@
   const status = document.getElementById("status");
   const connection = document.getElementById("connection");
   const announcer = document.getElementById("announcer");
-  const interval = Number(main.dataset.interval);
   const seconds = Number(main.dataset.seconds);
 
   const timezone = supportedTimezone(main.dataset.timezone);
@@ -144,7 +143,7 @@
 
   async function query(spec, from, to, retry) {
     const iso = (unix) => new Date(unix * 1000).toISOString();
-    const params = new URLSearchParams({ metric: spec.metric, label: spec.label, from: iso(from), to: iso(to) });
+    const params = new URLSearchParams({ host: main.dataset.host, metric: spec.metric, label: spec.label, from: iso(from), to: iso(to) });
     const response = await fetch("/api/v1/query?" + params, { signal: AbortSignal.timeout(10000) });
     if (response.status === 404) return null; // 아직 저장된 적이 없는 지표
     if (response.status === 503 && retry) {
@@ -164,6 +163,7 @@
   // 다시 그려 오른쪽이 비어 가는 것을 보여준다.
   async function loadCharts() {
     const data = status.firstElementChild.dataset;
+    const interval = Number(data.interval); // 첫 보고를 받은 뒤에 바뀔 수 있다
     const bucket = () => Math.floor(Number(data.saved) / (step || interval));
     const to = Number(data.now) + 1;
     const recent = to - loadedTo < Math.max(3 * step, 60);

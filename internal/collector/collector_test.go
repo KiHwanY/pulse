@@ -13,7 +13,7 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/KiHwanY/pulse/internal/storage"
+	"github.com/KiHwanY/pulse/internal/metric"
 )
 
 // fakeSource는 호출 횟수를 세고, 이름별로 정한 동작을 먼저 실행한다.
@@ -89,22 +89,22 @@ func (f *fakeSource) NetCounters(ctx context.Context) ([]NetCounter, error) {
 
 type fakeSink struct {
 	mu      sync.Mutex
-	batches []storage.Batch
+	batches []metric.Batch
 }
 
-func (s *fakeSink) Enqueue(b storage.Batch) {
+func (s *fakeSink) Enqueue(b metric.Batch) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.batches = append(s.batches, b)
 }
 
 // count는 지표가 담긴 배치 수다.
-func (s *fakeSink) count(metric, label string) int {
+func (s *fakeSink) count(name, label string) int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	n := 0
 	for _, b := range s.batches {
-		if slices.ContainsFunc(b.Samples, func(x storage.Sample) bool { return x.Metric == metric && x.Label == label }) {
+		if slices.ContainsFunc(b.Samples, func(x metric.Sample) bool { return x.Metric == name && x.Label == label }) {
 			n++
 		}
 	}
@@ -172,7 +172,7 @@ func (f *fixture) status(t *testing.T, name string) ProbeStatus {
 	return ProbeStatus{}
 }
 
-func (f *fixture) wantState(t *testing.T, name string, state storage.State, reason string, failures int) {
+func (f *fixture) wantState(t *testing.T, name string, state metric.State, reason string, failures int) {
 	t.Helper()
 	if s := f.status(t, name); s.State != state || s.Reason != reason || s.ConsecutiveFailures != failures {
 		t.Errorf("%s = %+v, want %s/%q/%d", name, s, state, reason, failures)
@@ -181,7 +181,7 @@ func (f *fixture) wantState(t *testing.T, name string, state storage.State, reas
 
 func TestCollectorSavesAllMetrics(t *testing.T) {
 	runCollector(t, func(*fixture) {}, func(t *testing.T, f *fixture) {
-		f.wantState(t, "cpu", storage.StateUnknown, "", 0)
+		f.wantState(t, "cpu", metric.StateUnknown, "", 0)
 		cycles(3)
 		for metric, want := range map[[2]string]int{
 			{MetricCPUUsage, ""}: 2, {MetricNetReceive, "en0"}: 2, {MetricNetTransmit, "en0"}: 2, // 첫 주기는 기준값
@@ -206,7 +206,7 @@ func TestCollectorSavesAllMetrics(t *testing.T) {
 		names := []string{}
 		for _, s := range f.c.Status() {
 			names = append(names, s.Name)
-			if s.State != storage.StateUp || s.LastSuccess.IsZero() {
+			if s.State != metric.StateUp || s.LastSuccess.IsZero() {
 				t.Errorf("status = %+v", s)
 			}
 		}
@@ -226,9 +226,9 @@ func TestProbeBlocked(t *testing.T) {
 	}, func(t *testing.T, f *fixture) {
 		time.Sleep(interval + 5*time.Second) // 첫 주기의 제한 시간(5초)이 지난 뒤
 		synctest.Wait()
-		f.wantState(t, bad, storage.StateDown, reasonTimeout, 1)
+		f.wantState(t, bad, metric.StateDown, reasonTimeout, 1)
 		cycles(99)
-		f.wantState(t, bad, storage.StateDown, reasonStuck, 1)
+		f.wantState(t, bad, metric.StateDown, reasonStuck, 1)
 		if n := len(f.source.callTimes(bad)); n != 1 {
 			t.Errorf("blocked call was started %d times", n)
 		}
@@ -246,7 +246,7 @@ func TestProbeBlocked(t *testing.T) {
 		f.source.hook(bad, nil)
 		close(release[bad])
 		cycles(1)
-		f.wantState(t, bad, storage.StateUp, "", 0)
+		f.wantState(t, bad, metric.StateUp, "", 0)
 		if f.sink.count(MetricDiskUsed, "/Volumes/b") != 1 {
 			t.Error("late result was saved or the retry was missed")
 		}
@@ -266,14 +266,14 @@ func TestProbeBackoff(t *testing.T) {
 		if want := []time.Duration{10, 20, 40, 80, 160, 300, 300, 300, 300}; !slices.Equal(gaps, want) {
 			t.Errorf("gaps = %v, want %v", gaps, want)
 		}
-		f.wantState(t, "memory", storage.StateDown, reasonError, len(times))
+		f.wantState(t, "memory", metric.StateDown, reasonError, len(times))
 		if n := f.sink.count(MetricCPUUsage, ""); n < 178 {
 			t.Errorf("cpu saved %d times", n)
 		}
 
 		f.source.hook("memory", nil)
 		cycles(30)
-		f.wantState(t, "memory", storage.StateUp, "", 0)
+		f.wantState(t, "memory", metric.StateUp, "", 0)
 		before := len(f.source.callTimes("memory"))
 		cycles(5)
 		if n := len(f.source.callTimes("memory")) - before; n != 5 {
@@ -288,7 +288,7 @@ func TestProbeTimeoutHonoursContext(t *testing.T) {
 	}, func(t *testing.T, f *fixture) {
 		time.Sleep(interval + 5*time.Second)
 		synctest.Wait()
-		f.wantState(t, "network", storage.StateDown, reasonTimeout, 1)
+		f.wantState(t, "network", metric.StateDown, reasonTimeout, 1)
 		if f.sink.count(MetricMemUsed, "") != 1 {
 			t.Error("other metrics were not saved in the same cycle")
 		}
@@ -306,8 +306,8 @@ func TestProbePanicIsContained(t *testing.T) {
 		f.source.hook("cpu", func(context.Context) error { panic("boom") })
 	}, func(t *testing.T, f *fixture) {
 		cycles(1)
-		f.wantState(t, "cpu", storage.StateDown, reasonError, 1)
-		f.wantState(t, "memory", storage.StateUp, "", 0)
+		f.wantState(t, "cpu", metric.StateDown, reasonError, 1)
+		f.wantState(t, "memory", metric.StateUp, "", 0)
 	})
 }
 
@@ -316,19 +316,19 @@ func TestProbeMountList(t *testing.T) {
 	release := map[string]chan struct{}{}
 	runCollector(t, func(*fixture) {}, func(t *testing.T, f *fixture) {
 		cycles(1)
-		f.wantState(t, "disk:/", storage.StateUp, "", 0)
+		f.wantState(t, "disk:/", metric.StateUp, "", 0)
 
 		f.source.hook("disk", func(context.Context) error { return errors.New("boom") })
 		cycles(1)
-		f.wantState(t, "disk", storage.StateDown, reasonError, 1)
-		f.wantState(t, "disk:/", storage.StateUnknown, "", 0)
+		f.wantState(t, "disk", metric.StateDown, reasonError, 1)
+		f.wantState(t, "disk:/", metric.StateUnknown, "", 0)
 
 		// 멈춘 마운트가 목록에서 사라지면 상태에서 빠지고, 돌아온 뒤 정리된다.
 		release[bad] = make(chan struct{})
 		f.source.hook("disk", nil)
 		f.source.hook(bad, func(context.Context) error { <-release[bad]; return nil })
 		cycles(2)
-		f.wantState(t, "disk:/", storage.StateUp, "", 0)
+		f.wantState(t, "disk:/", metric.StateUp, "", 0)
 		f.source.mu.Lock()
 		f.source.mounts = f.source.mounts[:1]
 		f.source.mu.Unlock()
@@ -352,8 +352,8 @@ func TestProbeDownMountStaysDown(t *testing.T) {
 		cycles(4) // 10, 20, 40초에 실패했고 다음 시도는 80초다
 		f.source.hook("disk", func(context.Context) error { return errors.New("boom") })
 		cycles(1)
-		f.wantState(t, bad, storage.StateDown, reasonError, 3)
-		f.wantState(t, "disk:/", storage.StateUnknown, "", 0)
+		f.wantState(t, bad, metric.StateDown, reasonError, 3)
+		f.wantState(t, "disk:/", metric.StateUnknown, "", 0)
 	})
 }
 
@@ -393,7 +393,7 @@ func TestProbeCallsAreCapped(t *testing.T) {
 		}
 		close(release)
 		cycles(2)
-		f.wantState(t, "disk:/Volumes/new15", storage.StateUp, "", 0)
+		f.wantState(t, "disk:/Volumes/new15", metric.StateUp, "", 0)
 		if n := len(f.c.disks); n != maxMounts {
 			t.Errorf("%d disk probes remain", n)
 		}

@@ -15,12 +15,16 @@ import (
 
 	"github.com/KiHwanY/pulse/internal/alert"
 	"github.com/KiHwanY/pulse/internal/collector"
+	"github.com/KiHwanY/pulse/internal/hosts"
 	"github.com/KiHwanY/pulse/internal/storage"
 )
 
 const (
 	noValue    = "-"
 	diskPrefix = "disk:"
+
+	maxAlertsShown = 50
+	skewShown      = 10 * time.Second // 시계가 이보다 다르면 표시한다
 )
 
 // metricView는 지표 하나의 표시 내용이다. 모든 상태는 State에 글자로 적는다.
@@ -35,10 +39,13 @@ type metricView struct {
 // statusView는 자동으로 갱신되는 영역의 내용이다.
 type statusView struct {
 	Now, Saved string // Unix 초. app.js가 차트를 다시 읽을 때를 정한다
+	Interval   string // 보고 있는 호스트의 수집 주기(초). 첫 보고 뒤에 바뀔 수 있다
 	Clock      string // 이 화면을 만든 시각
 	Summary    string
 	Age        string       // 마지막 수집 시각과 경과
 	Alerts     []metricView // Name과 State만 쓴다
+	MoreAlerts int          // 상한을 넘어 줄인 경고 수
+	Hosts      []hostView   // 다른 호스트를 받지 않으면 비어 있다
 	Metrics    []metricView
 	Disks      []metricView
 	Networks   []metricView // Value는 수신, Detail은 송신
@@ -49,13 +56,17 @@ type statusView struct {
 	Uptime     string
 }
 
-func (h *handler) statusView() statusView {
-	return buildStatusView(h.Status(), h.Now(), h.startedAt, h.Location, h.Interval)
+// hostView는 호스트 표의 한 줄이다.
+type hostView struct{ Name, State, CPU, Memory, Disk string }
+
+func (h *handler) statusView(data StatusData, name string) statusView {
+	return buildStatusView(data, name, h.Now(), h.startedAt, h.Location)
 }
 
-// statusBuilder는 상태 하나를 화면용으로 바꾸는 동안의 입력이다.
+// statusBuilder는 호스트 하나의 상태를 화면용으로 바꾸는 동안의 입력이다.
 type statusBuilder struct {
 	data   StatusData
+	host   hosts.Status
 	now    time.Time
 	loc    *time.Location
 	stale  bool
@@ -63,34 +74,49 @@ type statusBuilder struct {
 	values map[[2]string]float64 // 지표와 라벨별 최근 값
 }
 
-func buildStatusView(data StatusData, now, startedAt time.Time, loc *time.Location, interval time.Duration) statusView {
-	b := statusBuilder{
-		data: data, now: now, loc: loc,
+func newStatusBuilder(data StatusData, host hosts.Status, now time.Time, loc *time.Location) *statusBuilder {
+	b := &statusBuilder{
+		data: data, host: host, now: now, loc: loc,
+		// 받은 시각으로 판단하므로 호스트의 시계가 달라도 오래된 값이 되지 않는다.
+		stale:  !host.Latest.At.IsZero() && host.BatchAge > 3*host.Interval,
 		probes: map[string]collector.ProbeStatus{},
 		values: map[[2]string]float64{},
 	}
-	for _, p := range data.Collectors {
+	for _, p := range host.Collectors {
 		b.probes[p.Name] = p
 	}
-	for _, s := range data.Latest.Samples {
+	for _, s := range host.Latest.Samples {
 		b.values[[2]string{s.Metric, s.Label}] = s.Value
 	}
-	v := statusView{
-		Now:    strconv.FormatInt(now.Unix(), 10),
-		Saved:  "0",
-		Clock:  b.clock(now),
-		Uptime: now.Sub(startedAt).Truncate(time.Second).String(),
+	return b
+}
+
+// buildStatusView의 name은 목록에 있는 이름이어야 한다.
+func buildStatusView(data StatusData, name string, now, startedAt time.Time, loc *time.Location) statusView {
+	builders := make(map[string]*statusBuilder, len(data.Hosts))
+	for _, h := range data.Hosts {
+		builders[h.Name] = newStatusBuilder(data, h, now, loc)
 	}
-	if at := data.Storage.LastSuccess; !at.IsZero() {
+	b := builders[name]
+	v := statusView{
+		Now:      strconv.FormatInt(now.Unix(), 10),
+		Saved:    "0",
+		Interval: strconv.FormatInt(int64(b.host.Interval/time.Second), 10),
+		Clock:    b.clock(now),
+		Uptime:   now.Sub(startedAt).Truncate(time.Second).String(),
+	}
+	if at := data.SavedAt[name]; !at.IsZero() {
 		v.Saved = strconv.FormatInt(at.Unix(), 10)
 	}
-	if at := data.Latest.At; !at.IsZero() {
-		// 배치 시각은 주기에 맞춰 반올림하므로 조금 앞설 수 있다.
-		age := now.Sub(at)
-		b.stale = age > 3*interval || age < -interval
+	if at := b.host.Latest.At; !at.IsZero() {
 		v.Age = "마지막 수집 " + b.clock(at)
-		if !b.stale {
-			v.Age += fmt.Sprintf(" (%d초 전)", max(age, 0)/time.Second)
+		if !b.stale && b.online() {
+			v.Age += fmt.Sprintf(" (%d초 전)", b.host.BatchAge/time.Second)
+		}
+	}
+	if b.multiple() {
+		for _, h := range data.Hosts {
+			v.Hosts = append(v.Hosts, builders[h.Name].hostView())
 		}
 	}
 
@@ -117,7 +143,7 @@ func buildStatusView(data StatusData, now, startedAt time.Time, loc *time.Locati
 	for i := range v.Networks {
 		b.markAlert(&v.Networks[i], "net.", v.Networks[i].Name)
 	}
-	v.Alerts = b.alertViews()
+	v.Alerts, v.MoreAlerts = alertViews(data, builders)
 	v.Rules = b.rulesText()
 	v.Delivery = b.deliveryText()
 	v.Storage = b.storageText()
@@ -134,11 +160,82 @@ func (b *statusBuilder) clock(t time.Time) string {
 	return t.Format("2006-01-02 15:04:05 MST")
 }
 
+// multiple은 다른 호스트를 받는지 알려준다.
+func (b *statusBuilder) multiple() bool { return len(b.data.Hosts) > 1 }
+
+func (b *statusBuilder) online() bool { return b.host.State == storage.StateUp }
+
+func (b *statusBuilder) hostView() hostView {
+	disk := noValue
+	if disks := b.diskViews(); len(disks) > 0 {
+		disk = disks[0].Value // 사용률이 높은 순서다
+	}
+	return hostView{
+		Name:   b.host.Name,
+		State:  b.hostState(),
+		CPU:    b.percentView("", "cpu", collector.MetricCPUUsage, "").Value,
+		Memory: b.percentView("", "memory", collector.MetricMemPercent, "").Value,
+		Disk:   disk,
+	}
+}
+
+func (b *statusBuilder) hostState() string {
+	var parts []string
+	failed, _ := b.countProbes()
+	switch {
+	case b.host.State == storage.StateDown && b.host.LastSeen.IsZero():
+		parts = []string{"응답 없음", "보고를 받은 적 없음"}
+	case b.host.State == storage.StateDown:
+		parts = []string{"응답 없음", "마지막 " + b.clock(b.host.LastSeen)}
+	case !b.online():
+		parts = []string{"보고를 기다리는 중"}
+	case b.stale:
+		parts = []string{"수집 멈춤"}
+	case failed > 0:
+		parts = []string{fmt.Sprintf("수집 실패 %d건", failed)}
+	default:
+		parts = []string{"정상"}
+	}
+	if skew := b.host.Skew; b.online() && skew.Abs() > skewShown {
+		parts = append(parts, skewText(skew, b.host.Rejecting()))
+	}
+	if b.host.Conflict {
+		parts = append(parts, "다른 에이전트가 같은 이름을 씁니다")
+	}
+	return strings.Join(parts, " · ")
+}
+
+func skewText(skew time.Duration, rejecting bool) string {
+	direction := "빠름"
+	if skew < 0 {
+		direction = "느림"
+	}
+	if rejecting {
+		return fmt.Sprintf("시계가 %d분 %s. 값을 저장하지 않습니다", skew.Abs().Round(time.Minute)/time.Minute, direction)
+	}
+	return fmt.Sprintf("시계가 %d초 %s", skew.Abs().Round(time.Second)/time.Second, direction)
+}
+
+// countProbes는 실패한 수집 항목 수와, 아직 확인하지 못한 항목이 있는지
+// 알려준다.
+func (b *statusBuilder) countProbes() (failed int, waiting bool) {
+	for _, p := range b.host.Collectors {
+		switch p.State {
+		case storage.StateDown:
+			failed++
+		case storage.StateUp:
+		default:
+			waiting = true
+		}
+	}
+	return failed, waiting || len(b.host.Collectors) == 0
+}
+
 // current는 지금 값으로 보여줘도 되는 값만 반환한다. 오래됐거나 항목이
 // 정상이 아니면 지난 값이므로 숨긴다.
 func (b *statusBuilder) current(probe, metric, label string) (float64, bool) {
 	value, ok := b.values[[2]string{metric, label}]
-	return value, ok && !b.stale && b.probes[probe].State == storage.StateUp
+	return value, ok && !b.stale && b.online() && b.probes[probe].State == storage.StateUp
 }
 
 // stateText는 항목의 상태를 글자로 적는다. hasValue는 최근 배치에 값이
@@ -146,6 +243,10 @@ func (b *statusBuilder) current(probe, metric, label string) (float64, bool) {
 func (b *statusBuilder) stateText(probe string, hasValue bool) string {
 	p := b.probes[probe]
 	switch {
+	case b.host.State == storage.StateDown:
+		return "응답 없음"
+	case !b.online():
+		return "확인 중"
 	case p.State == storage.StateDown:
 		text := "실패: 읽기 오류"
 		switch p.Reason {
@@ -166,7 +267,7 @@ func (b *statusBuilder) stateText(probe string, hasValue bool) string {
 		return "갱신 안 됨"
 	case hasValue:
 		return "정상"
-	case probe == "swap" && !b.data.Latest.At.IsZero():
+	case probe == "swap" && !b.host.Latest.At.IsZero():
 		return "사용 안 함"
 	default:
 		return "수집 중"
@@ -205,7 +306,7 @@ func (b *statusBuilder) diskViews() []metricView {
 		percent float64
 	}
 	var disks []disk
-	for _, p := range b.data.Collectors {
+	for _, p := range b.host.Collectors {
 		path, ok := strings.CutPrefix(p.Name, diskPrefix)
 		if !ok {
 			continue
@@ -226,12 +327,12 @@ func (b *statusBuilder) diskViews() []metricView {
 }
 
 func (b *statusBuilder) hasNetworkValue() bool {
-	return slices.ContainsFunc(b.data.Latest.Samples, func(s storage.Sample) bool { return s.Metric == collector.MetricNetReceive })
+	return slices.ContainsFunc(b.host.Latest.Samples, func(s storage.Sample) bool { return s.Metric == collector.MetricNetReceive })
 }
 
 func (b *statusBuilder) networkViews() []metricView {
 	var views []metricView
-	for _, s := range b.data.Latest.Samples {
+	for _, s := range b.host.Latest.Samples {
 		if s.Metric != collector.MetricNetReceive {
 			continue
 		}
@@ -251,7 +352,7 @@ func (b *statusBuilder) networkViews() []metricView {
 // 그 이유를 그대로 둔다.
 func (b *statusBuilder) markAlert(v *metricView, metricPrefix, label string) {
 	for _, a := range b.data.Alerts.Active {
-		if !strings.HasPrefix(a.Metric, metricPrefix) || a.Label != label {
+		if a.Host != b.host.Name || !strings.HasPrefix(a.Metric, metricPrefix) || a.Label != label {
 			continue
 		}
 		switch {
@@ -263,41 +364,57 @@ func (b *statusBuilder) markAlert(v *metricView, metricPrefix, label string) {
 	}
 }
 
-func alertName(a alert.Alert) string {
-	if a.Target == "" {
-		return a.Name
+// alertName은 다른 호스트를 받을 때만 호스트 이름을 붙인다.
+func alertName(a alert.Alert, multiple bool) string {
+	name := a.Name
+	if multiple {
+		name = a.Host + " " + name
 	}
-	return a.Name + " " + a.Target
+	if a.Target != "" {
+		name += " " + a.Target
+	}
+	return name
 }
 
-// alertViews는 진행 중인 경고다. 값은 화면의 다른 곳과 같은 배치에서 읽는다.
-func (b *statusBuilder) alertViews() []metricView {
-	views := make([]metricView, 0, len(b.data.Alerts.Active))
-	for _, a := range b.data.Alerts.Active {
-		parts := []string{a.Condition}
-		if a.Metric != "" {
+// alertViews는 모든 호스트의 진행 중인 경고다. 값은 화면의 다른 곳과 같은
+// 배치에서 읽는다. more는 상한을 넘어 줄인 수다.
+func alertViews(data StatusData, builders map[string]*statusBuilder) (views []metricView, more int) {
+	active := data.Alerts.Active
+	if len(active) > maxAlertsShown {
+		active, more = active[:maxAlertsShown], len(active)-maxAlertsShown
+	}
+	for _, a := range active {
+		b := builders[a.Host]
+		if b == nil {
+			continue
+		}
+		var parts []string
+		switch {
+		case a.Metric != "":
 			current := "현재 값 없음"
-			if value, ok := b.values[[2]string{a.Metric, a.Label}]; ok && !b.stale {
+			if value, ok := b.values[[2]string{a.Metric, a.Label}]; ok && !b.stale && b.online() {
 				current = collector.FormatValue(a.Metric, value)
 			}
-			parts[0] = current + " (기준 " + a.Condition + ")"
+			parts = append(parts, current+" (기준 "+a.Condition+")")
+		case a.Condition != "":
+			parts = append(parts, a.Condition)
 		}
 		parts = append(parts, b.clock(a.Since)+"부터")
 		title := "경고: "
 		if a.Recovering {
 			title = "경고(복구 확인 중): "
 		}
-		views = append(views, metricView{Name: title + alertName(a), State: strings.Join(parts, " · ")})
+		views = append(views, metricView{Name: title + alertName(a, b.multiple()), State: strings.Join(parts, " · ")})
 	}
-	return views
+	return views, more
 }
 
 func (b *statusBuilder) rulesText() string {
-	names := "없음"
-	if len(b.data.Alerts.NoValue) > 0 {
-		names = strings.Join(b.data.Alerts.NoValue, ", ")
+	rules, names := b.data.Alerts.Rules[b.host.Name], "없음"
+	if len(rules.NoValue) > 0 {
+		names = strings.Join(rules.NoValue, ", ")
 	}
-	return fmt.Sprintf("%d개 · 값이 없는 규칙: %s", b.data.Alerts.Rules, names)
+	return fmt.Sprintf("%d개 · 값이 없는 규칙: %s", rules.Count, names)
 }
 
 func (b *statusBuilder) deliveryText() string {
@@ -335,7 +452,7 @@ func deliveryReason(reason string) string {
 
 func (b *statusBuilder) storageText() string {
 	s := b.data.Storage
-	if b.data.Storage.Delayed() {
+	if b.data.Storage.Delayed {
 		return fmt.Sprintf("저장 지연: 대기 %d건. 차트에는 저장된 값만 나옵니다", s.Queued)
 	}
 	switch s.State {
@@ -355,30 +472,36 @@ func (b *statusBuilder) storageText() string {
 // summary는 가장 중요한 상태 하나만 적는다. 경과 시간처럼 계속 바뀌는 값은
 // 넣지 않는다. 화면 낭독기가 바뀔 때마다 읽기 때문이다.
 func (b *statusBuilder) summary() string {
-	failed, collecting := 0, b.data.Storage.State == storage.StateUnknown || len(b.data.Collectors) == 0
-	for _, p := range b.data.Collectors {
-		switch p.State {
-		case storage.StateDown:
-			failed++
-		case storage.StateUp:
-		default:
-			collecting = true
+	failed, waiting := b.countProbes()
+	collecting := waiting || b.data.Storage.State == storage.StateUnknown
+	var silent []string
+	for _, h := range b.data.Hosts {
+		if h.State == storage.StateDown {
+			silent = append(silent, h.Name)
 		}
 	}
 	_, hasCPU := b.values[[2]string{collector.MetricCPUUsage, ""}]
 	switch {
+	case b.host.State == storage.StateDown && b.host.LastSeen.IsZero():
+		return "응답 없음. 보고를 받은 적 없음"
+	case b.host.State == storage.StateDown:
+		return "응답 없음. 마지막 수신 " + b.clock(b.host.LastSeen)
+	case !b.online():
+		return "보고를 기다리는 중"
 	case b.stale:
-		return "수집이 멈췄습니다. 마지막 수집 " + b.clock(b.data.Latest.At)
+		return "수집이 멈췄습니다. 마지막 수집 " + b.clock(b.host.Latest.At)
+	case len(silent) > 0:
+		return fmt.Sprintf("응답 없는 호스트 %d대: %s", len(silent), strings.Join(silent, ", "))
 	case len(b.data.Alerts.Active) > 0:
 		first := b.data.Alerts.Active[0]
-		text := fmt.Sprintf("경고 %d건: %s", len(b.data.Alerts.Active), alertName(first))
+		text := fmt.Sprintf("경고 %d건: %s", len(b.data.Alerts.Active), alertName(first, b.multiple()))
 		if more := len(b.data.Alerts.Active) - 1; more > 0 {
 			text += fmt.Sprintf(" 외 %d건", more)
 		}
 		return text
 	case b.data.Storage.State == storage.StateDown:
 		return "저장에 실패하고 있습니다"
-	case b.data.Storage.Delayed():
+	case b.data.Storage.Delayed:
 		return "저장이 늦어지고 있습니다"
 	case failed > 0:
 		return fmt.Sprintf("수집 실패 %d건", failed)
@@ -393,13 +516,17 @@ func (b *statusBuilder) summary() string {
 
 // pageView는 화면 전체의 내용이다.
 type pageView struct {
-	Host, Timezone    string
-	Interval, Seconds string // 수집 주기와 차트 기간(초)
-	Range             string
-	Ranges            []rangeLink
-	Disks, Networks   []choice
-	Charts            []chartView
-	Status            statusView
+	Host, Timezone  string
+	HostParam       string // 이 서버면 비어 있다. 폼과 링크가 유지할 값
+	StatusURL       string
+	EventsURL       string
+	Hosts           []rangeLink // 다른 호스트를 받지 않으면 비어 있다
+	Seconds         string      // 차트 기간(초)
+	Range           string
+	Ranges          []rangeLink
+	Disks, Networks []choice
+	Charts          []chartView
+	Status          statusView
 }
 
 type rangeLink struct {
@@ -427,7 +554,7 @@ type chartSeries struct {
 	Peak   bool   `json:"peak"` // 긴 구간에서는 최대값도 그린다
 }
 
-type pageParams struct{ span, disk, net string }
+type pageParams struct{ span, disk, net, host string }
 
 func rangeSeconds(name string) (int64, bool) {
 	switch name {
@@ -443,11 +570,11 @@ func rangeSeconds(name string) (int64, bool) {
 }
 
 func parsePage(rawQuery string) (pageParams, error) {
-	params, err := parseParams(rawQuery, "range", "disk", "net")
+	params, err := parseParams(rawQuery, "range", "disk", "net", "host")
 	if err != nil {
 		return pageParams{}, err
 	}
-	p := pageParams{span: "1h", disk: params["disk"], net: params["net"]}
+	p := pageParams{span: "1h", disk: params["disk"], net: params["net"], host: params["host"]}
 	if span, given := params["range"]; given {
 		p.span = span
 	}
@@ -460,16 +587,22 @@ func parsePage(rawQuery string) (pageParams, error) {
 func (h *handler) index(w http.ResponseWriter, r *http.Request) {
 	params, err := parsePage(r.URL.RawQuery)
 	if err != nil {
-		http.Error(w, "invalid parameter: "+err.Error(), http.StatusBadRequest)
+		failPage(w, err)
+		return
+	}
+	data := h.Status()
+	host, err := data.host(params.host)
+	if err != nil {
+		failPage(w, err)
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), queryTimeout)
 	defer cancel()
-	keys, err := h.Store.Series(ctx, h.Host)
+	keys, err := h.Store.Series(ctx, host.Name)
 	if err != nil { // 선택지가 없어도 현재 값은 볼 수 있어야 한다
 		h.Logger.ErrorContext(r.Context(), "list series for the page", slog.Any("error", err))
 	}
-	page, err := h.pageView(params, keys)
+	page, err := h.pageView(params, data, host, keys)
 	if err != nil {
 		h.Logger.ErrorContext(r.Context(), "build page", slog.Any("error", err))
 		http.Error(w, "internal server error", http.StatusInternalServerError)
@@ -478,7 +611,7 @@ func (h *handler) index(w http.ResponseWriter, r *http.Request) {
 	h.render(w, r, indexPage(page)) //nolint:contextcheck // templ 컴포넌트는 ctx를 Render에서 받는다
 }
 
-func (h *handler) pageView(params pageParams, keys []storage.SeriesKey) (pageView, error) {
+func (h *handler) pageView(params pageParams, data StatusData, host hosts.Status, keys []storage.SeriesKey) (pageView, error) {
 	var disks, nets []string
 	memory := []chartSeries{{Name: "메모리", Metric: collector.MetricMemPercent}}
 	for _, k := range keys {
@@ -492,28 +625,39 @@ func (h *handler) pageView(params pageParams, keys []storage.SeriesKey) (pageVie
 		}
 	}
 	disk := pick(disks, params.disk, "/")
-	net := pick(nets, params.net, busiestInterface(h.Status().Latest))
+	net := pick(nets, params.net, busiestInterface(host.Latest))
 
 	seconds, _ := rangeSeconds(params.span)
 	page := pageView{
-		Host:     h.Host,
+		Host:     host.Name,
 		Timezone: h.Location.String(),
-		Interval: strconv.FormatInt(int64(h.Interval/time.Second), 10),
 		Seconds:  strconv.FormatInt(seconds, 10),
 		Range:    params.span,
 		Disks:    choices(disks, disk),
 		Networks: choices(nets, net),
-		Status:   h.statusView(),
+		Status:   h.statusView(data, host.Name),
+	}
+	if !host.Local {
+		page.HostParam = host.Name
+	}
+	page.StatusURL = withQuery("/fragments/status", "host", page.HostParam)
+	page.EventsURL = withQuery("/events", "host", page.HostParam)
+	if len(data.Hosts) > 1 {
+		for _, other := range data.Hosts {
+			link := rangeLink{Label: other.Name, Current: other.Name == host.Name}
+			if other.Local {
+				link.Label += "(이 서버)"
+				link.URL = withQuery("/", "range", params.span)
+			} else {
+				link.URL = withQuery("/", "host", other.Name, "range", params.span)
+			}
+			page.Hosts = append(page.Hosts, link)
+		}
 	}
 	for _, l := range []rangeLink{{Label: "1시간", URL: "1h"}, {Label: "24시간", URL: "24h"}, {Label: "7일", URL: "7d"}} {
-		q := url.Values{"range": {l.URL}}
-		if disk != "" {
-			q.Set("disk", disk)
-		}
-		if net != "" {
-			q.Set("net", net)
-		}
-		page.Ranges = append(page.Ranges, rangeLink{l.Label, "/?" + q.Encode(), l.URL == params.span})
+		page.Ranges = append(page.Ranges, rangeLink{
+			l.Label, withQuery("/", "range", l.URL, "disk", disk, "net", net, "host", page.HostParam), l.URL == params.span,
+		})
 	}
 
 	type chart struct {
@@ -541,6 +685,20 @@ func (h *handler) pageView(params pageParams, keys []storage.SeriesKey) (pageVie
 		page.Charts = append(page.Charts, chartView{c.title, c.unit, string(series)})
 	}
 	return page, nil
+}
+
+// withQuery는 이름과 값의 쌍을 붙인다. 빈 값은 뺀다.
+func withQuery(path string, pairs ...string) string {
+	q := url.Values{}
+	for pair := range slices.Chunk(pairs, 2) {
+		if pair[1] != "" {
+			q.Set(pair[0], pair[1])
+		}
+	}
+	if len(q) == 0 {
+		return path
+	}
+	return path + "?" + q.Encode()
 }
 
 // pick은 요청한 값, 기본값, 첫 번째 순서로 목록에 있는 것을 고른다.

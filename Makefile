@@ -33,3 +33,4 @@ lint:
 
 build:
 	CGO_ENABLED=0 go build -trimpath -o bin/pulse-server ./cmd/pulse-server
+	CGO_ENABLED=0 go build -trimpath -o bin/pulse-agent ./cmd/pulse-agent

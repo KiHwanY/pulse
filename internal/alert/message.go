@@ -16,7 +16,8 @@ const maxMessageUnits = 4000
 
 // notice는 보낼 알림 하나다. 상태와 함께 저장한다.
 type notice struct {
-	Kind        string    `json:"kind"` // firing, ongoing, recovered, ended
+	Kind        string    `json:"kind"`           // firing, ongoing, recovered, ended
+	Host        string    `json:"host,omitempty"` // 비어 있으면 이 서버
 	Name        string    `json:"name"`
 	Metric      string    `json:"metric,omitempty"`
 	Label       string    `json:"label,omitempty"`
@@ -26,6 +27,7 @@ type notice struct {
 	At          time.Time `json:"at"`
 	Started     time.Time `json:"started"`
 	Recovered   time.Time `json:"recovered,omitzero"`
+	LastSeen    time.Time `json:"last_seen,omitzero"` // 응답 없음의 마지막 수신
 }
 
 func (e event) kind() string {
@@ -54,8 +56,9 @@ func (n notice) valid() bool {
 	return n.reminder() || n.Kind == eventRecovered.kind() || n.Kind == eventEnded.kind()
 }
 
-// compose는 앞에서부터 한 메시지에 들어가는 만큼 합친다.
-func compose(notices []notice, dropped int, host string, loc *time.Location) (text string, count int) {
+// compose는 앞에서부터 한 메시지에 들어가는 만큼 합친다. local은 이 서버의
+// 이름이다.
+func compose(notices []notice, dropped int, local string, loc *time.Location) (text string, count int) {
 	suffix := ""
 	if dropped > 0 {
 		suffix = fmt.Sprintf("\n\n보내지 못하고 버린 알림 %d건", dropped)
@@ -63,7 +66,7 @@ func compose(notices []notice, dropped int, host string, loc *time.Location) (te
 	var b strings.Builder
 	left := maxMessageUnits - units(suffix)
 	for _, n := range notices {
-		part := n.text(host, loc)
+		part := n.text(local, loc)
 		if count > 0 {
 			part = "\n\n" + part
 		}
@@ -80,7 +83,12 @@ func compose(notices []notice, dropped int, host string, loc *time.Location) (te
 
 func units(s string) int { return len(utf16.Encode([]rune(s))) }
 
-func (n notice) text(host string, loc *time.Location) string {
+func (n notice) text(local string, loc *time.Location) string {
+	const full = "2006-01-02 15:04:05"
+	host := n.Host
+	if host == "" {
+		host = local
+	}
 	title := map[string]string{"firing": "경고", "ongoing": "계속", "recovered": "복구", "ended": "종료"}[n.Kind]
 	lines := []string{fmt.Sprintf("[%s] %s · %s", title, host, clean(n.Name))}
 	if name := targetName(n.key()); name != "" {
@@ -103,6 +111,13 @@ func (n notice) text(host string, loc *time.Location) string {
 			hold = ", " + hold
 		}
 		lines = append(lines, fmt.Sprintf("현재 %s (기준 %s%s)", value, n.Condition, hold))
+	case n.Name == nameDown && n.reminder() && n.LastSeen.IsZero():
+		lines = append(lines, "서버가 시작된 뒤 보고 없음")
+	case n.Name == nameDown && n.reminder():
+		if hold != "" {
+			hold = " (" + hold + ")"
+		}
+		lines = append(lines, "마지막 수신: "+n.LastSeen.In(loc).Format(full+" MST")+hold)
 	case n.reminder():
 		if hold != "" {
 			hold = " (" + hold + ")"
@@ -110,7 +125,6 @@ func (n notice) text(host string, loc *time.Location) string {
 		lines = append(lines, "원인: "+n.Condition+hold)
 	}
 
-	const full = "2006-01-02 15:04:05"
 	started := n.Started.In(loc)
 	switch n.Kind {
 	case eventOngoing.kind():

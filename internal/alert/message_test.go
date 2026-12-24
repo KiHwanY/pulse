@@ -34,6 +34,10 @@ func TestMessageText(t *testing.T) {
 			"[종료] web-1 · 디스크 사용률\n대상: /data\n대상이 사라져 감시를 끝냅니다\n시작: 2026-12-23 14:03:20 KST"},
 		{"collection", notice{Kind: "firing", Name: nameCollect, Label: "disk:/backup", Condition: "응답 없음", HoldSeconds: 300, Started: start},
 			"[경고] web-1 · 수집 실패\n대상: 디스크 /backup\n원인: 응답 없음 (5분 지속)\n시작: 2026-12-23 14:03:20 KST"},
+		{"host down", notice{Kind: "firing", Host: "db-1", Name: nameDown, HoldSeconds: 120, Started: start.Add(30 * time.Second), LastSeen: start},
+			"[경고] db-1 · 호스트 응답 없음\n마지막 수신: 2026-12-23 14:03:20 KST (2분 지속)\n시작: 2026-12-23 14:03:50 KST"},
+		{"host still down", notice{Kind: "ongoing", Host: "db-1", Name: nameDown, Started: start, At: start.Add(4 * time.Hour)},
+			"[계속] db-1 · 호스트 응답 없음\n서버가 시작된 뒤 보고 없음\n시작: 2026-12-23 14:03:20 KST (4시간째)"},
 		{"awkward label", with(func(n *notice) { n.Kind, n.Value, n.Label = "firing", value(92.3), "/a\n[복구] <b>_\xff" }),
 			"[경고] web-1 · 디스크 사용률\n대상: /a?[복구] <b>_?\n현재 92.3 % (기준 90 % 이상, 5분 지속)\n시작: 2026-12-23 14:03:20 KST"},
 	}

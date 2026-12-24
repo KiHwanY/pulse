@@ -10,6 +10,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"net/http"
 	"os"
 	"os/signal"
 	"runtime/debug"
@@ -21,7 +22,10 @@ import (
 	"github.com/KiHwanY/pulse/internal/alert"
 	"github.com/KiHwanY/pulse/internal/collector"
 	"github.com/KiHwanY/pulse/internal/config"
+	"github.com/KiHwanY/pulse/internal/hosts"
+	"github.com/KiHwanY/pulse/internal/ingest"
 	"github.com/KiHwanY/pulse/internal/notify"
+	"github.com/KiHwanY/pulse/internal/setting"
 	"github.com/KiHwanY/pulse/internal/storage"
 	"github.com/KiHwanY/pulse/internal/web"
 	assets "github.com/KiHwanY/pulse/web"
@@ -70,7 +74,7 @@ func exitCode(err error) int {
 	}
 }
 
-func run(ctx context.Context, args []string, lookup config.LookupEnv, stdout, stderr io.Writer) error {
+func run(ctx context.Context, args []string, lookup setting.LookupEnv, stdout, stderr io.Writer) error {
 	flags := flag.NewFlagSet("pulse-server", flag.ContinueOnError)
 	flags.SetOutput(io.Discard) // 에러는 main에서 한 번만 출력한다
 	configPath := flags.String("config", "", "설정 파일 경로 (기본: PULSE_CONFIG, 없으면 ./pulse.yaml)")
@@ -110,7 +114,7 @@ func run(ctx context.Context, args []string, lookup config.LookupEnv, stdout, st
 		return sendTest(ctx, cfg, stdout)
 	}
 
-	logger := newLogger(cfg.Log, stderr)
+	logger := cfg.Log.NewLogger(stderr)
 	logger.Debug("configuration loaded", slog.String("path", path), slog.Any("config", cfg))
 	return serve(ctx, cfg, logger)
 }
@@ -121,7 +125,7 @@ func sendTest(ctx context.Context, cfg config.Config, stdout io.Writer) error {
 	if missing := cfg.Telegram.Missing(); len(missing) > 0 {
 		return configError{fmt.Errorf("telegram is not configured, set %s", strings.Join(missing, " and "))}
 	}
-	host, err := hostName(cfg.Collector.Host)
+	host, err := setting.HostName(cfg.Collector.Host)
 	if err != nil {
 		return configError{err}
 	}
@@ -141,12 +145,26 @@ func newTelegram(cfg config.TelegramConfig) *notify.Telegram {
 // closeTimeout은 저장 마무리와 데이터베이스 닫기를 각각 기다리는 시간이다.
 const closeTimeout = 5 * time.Second
 
-// serve는 저장소, 수집, HTTP 서버를 연결해 실행한다. 데이터베이스를 포트보다
+// serve는 저장소, 수집, 두 HTTP 서버를 연결해 실행한다. 데이터베이스를 포트보다
 // 먼저 열어 같은 데이터베이스로 두 번 실행하는 것을 막는다.
 func serve(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
-	host, err := hostName(cfg.Collector.Host)
+	started := time.Now()
+	read := func() (time.Time, time.Duration) {
+		now := time.Now()
+		return now.Round(0).UTC(), now.Sub(started)
+	}
+	host, err := setting.HostName(cfg.Collector.Host)
 	if err != nil {
 		return configError{err}
+	}
+	if err := cfg.ValidateHosts(host); err != nil {
+		return configError{fmt.Errorf("invalid configuration:\n%w", err)}
+	}
+	var cert *ingest.Certificate
+	if cfg.Ingest.Listen != "" && cfg.Ingest.TLSCert != "" {
+		if cert, err = ingest.LoadCertificate(cfg.Ingest.TLSCert, cfg.Ingest.TLSKey, read, logger); err != nil {
+			return configError{fmt.Errorf("ingest.tls_cert, ingest.tls_key: %w", err)}
+		}
 	}
 	static, err := assets.Static()
 	if err != nil {
@@ -164,7 +182,12 @@ func serve(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 		logger.Warn("read alert state failed, starting empty", slog.Any("error", err))
 	}
 
-	pipeline, err := newPipeline(cfg, host, store, alertState, logger)
+	// 신호를 받아도 바로 멈추지 않고 runServers가 종료를 시작하며 취소한다.
+	// 서버 하나가 에러로 끝났을 때도 같은 순서로 멈추기 위해서다.
+	runCtx, stopAll := context.WithCancel(context.WithoutCancel(ctx))
+	defer stopAll()
+
+	pipeline, err := newPipeline(cfg, host, store, alertState, read, logger)
 	if err != nil {
 		return errors.Join(err, store.Close())
 	}
@@ -175,48 +198,92 @@ func serve(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 		Now:      time.Now,
 		Store:    store,
 		Status:   pipeline.status,
-		Host:     host,
-		Interval: cfg.Collector.Interval,
-		Done:     ctx.Done(),
+		Done:     runCtx.Done(),
 	})
 	if err != nil {
 		return errors.Join(err, store.Close())
 	}
 
-	srv := web.NewServer(cfg.Server.Listen, handler)
-	srv.ErrorLog = slog.NewLogLogger(logger.Handler(), slog.LevelWarn)
-	var lc net.ListenConfig
-	ln, err := lc.Listen(ctx, "tcp", srv.Addr)
+	dashboard := web.NewServer(cfg.Server.Listen, handler)
+	dashboard.ErrorLog = slog.NewLogLogger(logger.Handler(), slog.LevelWarn)
+	ln, err := listen(ctx, "server.listen", cfg.Server.Listen)
 	if err != nil {
-		return errors.Join(fmt.Errorf("listen on %s: %w", srv.Addr, err), store.Close())
+		return errors.Join(err, store.Close())
+	}
+	servers := []httpServer{{"http", dashboard, ln}}
+	if cfg.Ingest.Listen != "" {
+		receiver, err := newIngest(ctx, cfg, pipeline.hosts, cert, read, logger)
+		if err != nil {
+			return errors.Join(err, ln.Close(), store.Close())
+		}
+		servers = append(servers, receiver)
 	}
 
-	stop := pipeline.start(ctx)
+	received := make(chan struct{})
+	stop := pipeline.start(runCtx, received)
 	logger.Info("server started", slog.String("addr", ln.Addr().String()), slog.String("version", version()),
 		slog.String("host", host), slog.Duration("interval", cfg.Collector.Interval))
 
-	// 신호를 받으면 ctx가 취소되어 수집 정지와 HTTP 정리가 동시에 시작된다.
-	err = errors.Join(web.Serve(ctx, srv, ln, cfg.Server.ShutdownTimeout, logger), stop())
-	if err != nil {
+	err = runServers(ctx, runCtx, stopAll, servers, cfg.Server.ShutdownTimeout, logger)
+	close(received)
+	if err = errors.Join(err, stop()); err != nil {
 		return err
 	}
 	logger.Info("shutdown complete")
 	return nil
 }
 
-// hostName은 지표에 붙일 호스트 이름을 정한다.
-func hostName(configured string) (string, error) {
-	if configured != "" {
-		return configured, nil
-	}
-	name, err := os.Hostname()
-	if err == nil {
-		err = config.ValidateHostName(name)
-	}
+type httpServer struct {
+	name string
+	srv  *http.Server
+	ln   net.Listener
+}
+
+func listen(ctx context.Context, key, addr string) (net.Listener, error) {
+	var lc net.ListenConfig
+	ln, err := lc.Listen(ctx, "tcp", addr)
 	if err != nil {
-		return "", fmt.Errorf("the system host name cannot be used, set collector.host: %w", err)
+		return nil, fmt.Errorf("%s: listen on %s: %w", key, addr, err)
 	}
-	return name, nil
+	return ln, nil
+}
+
+// newIngest는 에이전트의 보고를 받는 서버를 만들고 포트를 연다.
+func newIngest(ctx context.Context, cfg config.Config, registry *hosts.Registry, cert *ingest.Certificate,
+	read func() (time.Time, time.Duration), logger *slog.Logger,
+) (httpServer, error) {
+	handler, err := ingest.NewHandler(ingest.Options{Token: cfg.Agent.Token, Hosts: registry, Read: read, Logger: logger})
+	if err != nil {
+		return httpServer{}, err
+	}
+	ln, err := listen(ctx, "ingest.listen", cfg.Ingest.Listen)
+	if err != nil {
+		return httpServer{}, err
+	}
+	logger.Info("accepting agent reports", slog.String("addr", ln.Addr().String()),
+		slog.Bool("tls", cert != nil), slog.Int("hosts", len(cfg.Ingest.Hosts)))
+	return httpServer{"ingest", ingest.NewServer(handler, read, logger), ingest.NewListener(ln, cert)}, nil
+}
+
+// runServers는 신호를 받거나 서버 하나가 에러로 끝날 때까지 기다린 뒤, stopAll로
+// 수집, 알림, 모든 서버를 함께 멈추고 서버가 끝나기를 기다린다.
+func runServers(signal, runCtx context.Context, stopAll func(), servers []httpServer, timeout time.Duration, logger *slog.Logger) error {
+	done := make(chan error, len(servers))
+	for _, s := range servers {
+		go func() { done <- web.Serve(runCtx, s.name, s.srv, s.ln, timeout, logger) }()
+	}
+	var errs []error
+	select {
+	case <-signal.Done():
+	case err := <-done:
+		errs = append(errs, err)
+	}
+	logger.Info("shutdown started", slog.Duration("timeout", timeout))
+	stopAll()
+	for range len(servers) - len(errs) {
+		errs = append(errs, <-done)
+	}
+	return errors.Join(errs...)
 }
 
 func warnLoosePermissions(path string, logger *slog.Logger) {
@@ -235,21 +302,30 @@ type pipeline struct {
 	store     storage.Store
 	writer    *storage.Writer
 	collector *collector.Collector
+	hosts     *hosts.Registry
 	alerts    *alert.Manager
 }
 
-func newPipeline(cfg config.Config, host string, store storage.Store, alertState []byte, logger *slog.Logger) (*pipeline, error) {
-	started := time.Now()
-	read := func() (time.Time, time.Duration) {
-		now := time.Now()
-		return now.Round(0).UTC(), now.Sub(started)
+func newPipeline(cfg config.Config, host string, store storage.Store, alertState []byte,
+	read func() (time.Time, time.Duration), logger *slog.Logger,
+) (*pipeline, error) {
+	interval := cfg.Collector.Interval
+	p := &pipeline{store: store}
+	p.writer = storage.NewWriter(store, storage.WriterOptions{Retention: cfg.Storage.Retention, Interval: interval, Read: read, Logger: logger})
+	var err error
+	p.hosts, err = hosts.New(hosts.Options{
+		Local: host, Interval: interval, Names: cfg.Ingest.Hosts,
+		Probes: func() []collector.ProbeStatus { return p.collector.Status() }, // collector는 바로 아래에서 만든다
+		Read:   read, Queue: p.writer, Logger: logger,
+	})
+	if err != nil {
+		return nil, err
 	}
-	writer := storage.NewWriter(store, storage.WriterOptions{Retention: cfg.Storage.Retention, Read: read, Logger: logger})
-	c, err := collector.New(collector.Options{
+	p.collector, err = collector.New(collector.Options{
 		Host:     host,
-		Interval: cfg.Collector.Interval,
+		Interval: interval,
 		Source:   collector.SystemSource{},
-		Sink:     writer,
+		Sink:     p.hosts,
 		Read: func() collector.Reading {
 			wall, mono := read()
 			return collector.Reading{Wall: wall, Mono: mono}
@@ -259,18 +335,15 @@ func newPipeline(cfg config.Config, host string, store storage.Store, alertState
 	if err != nil {
 		return nil, err
 	}
-	p := &pipeline{store: store, writer: writer, collector: c}
 
 	options := alert.Options{
-		Host:     host,
-		Interval: cfg.Collector.Interval,
 		Rules:    cfg.Alerts.Rules,
 		Location: cfg.Display.Location,
 		Input:    p.alertInput,
 		Read:     read,
 		Missing:  cfg.Telegram.Missing(),
 		Saved:    alertState,
-		Save:     writer.SaveAlerts,
+		Save:     p.writer.SaveAlerts,
 		Logger:   logger,
 	}
 	if len(options.Missing) == 0 {
@@ -288,35 +361,39 @@ func newPipeline(cfg config.Config, host string, store storage.Store, alertState
 }
 
 func (p *pipeline) alertInput() alert.Input {
-	latest, _ := p.writer.Latest() // 없으면 시각이 zero다
-	return alert.Input{Collectors: p.collector.Status(), Storage: p.writer.Status(), Latest: latest}
+	return alert.Input{Hosts: p.hosts.Snapshot(), Storage: p.writer.Status()}
 }
 
 func (p *pipeline) status() web.StatusData {
 	in := p.alertInput()
-	return web.StatusData{Collectors: in.Collectors, Storage: in.Storage, Latest: in.Latest, Alerts: p.alerts.Status()}
+	saved := make(map[string]time.Time, len(in.Hosts))
+	for _, h := range in.Hosts {
+		saved[h.Name] = p.writer.SavedAt(h.Name)
+	}
+	return web.StatusData{Hosts: in.Hosts, Storage: in.Storage, SavedAt: saved, Alerts: p.alerts.Status()}
 }
 
 // start는 수집, 알림, 저장을 시작한다. ctx가 취소되면 수집과 알림이 먼저
-// 끝나고, 그 뒤에 남은 배치와 알림 상태를 저장한다. stop은 저장이 끝나기를 기다려 데이터베이스를 닫는다.
-func (p *pipeline) start(ctx context.Context) (stop func() error) {
-	collectCtx, stopCollecting := context.WithCancel(ctx)
+// 끝나고, 에이전트의 보고를 더 받지 않게 되면(received) 남은 배치와 알림 상태를
+// 저장한다. stop은 저장이 끝나기를 기다려 데이터베이스를 닫는다. received가
+// 닫힌 뒤에 불러야 한다.
+func (p *pipeline) start(ctx context.Context, received <-chan struct{}) (stop func() error) {
 	writeCtx, stopWriting := context.WithCancel(context.WithoutCancel(ctx))
 	collected, written := make(chan error, 1), make(chan error, 1)
 	alerted := make(chan struct{})
 	go func() {
 		defer close(alerted)
-		p.alerts.Run(collectCtx)
+		p.alerts.Run(ctx)
 	}()
 	go func() {
-		collected <- p.collector.Run(collectCtx)
+		collected <- p.collector.Run(ctx)
 		<-alerted
+		<-received
 		stopWriting()
 	}()
 	go func() { written <- p.writer.Run(writeCtx) }()
 
 	return func() error {
-		stopCollecting() // HTTP 서버가 에러로 끝난 경우에는 ctx가 살아 있다
 		err := waitFor(written, "save remaining batches")
 		if errors.Is(err, errWaitTimeout) {
 			// 저장이 멈춰 있으면 Close도 끝나지 않는다. 커밋된 데이터는 안전하다.
@@ -339,14 +416,6 @@ func waitFor(done <-chan error, what string) error {
 	case <-timer.C:
 		return fmt.Errorf("%s: %w", what, errWaitTimeout)
 	}
-}
-
-func newLogger(cfg config.LogConfig, w io.Writer) *slog.Logger {
-	opts := &slog.HandlerOptions{Level: cfg.SlogLevel()}
-	if cfg.Format == "json" {
-		return slog.New(slog.NewJSONHandler(w, opts))
-	}
-	return slog.New(slog.NewTextHandler(w, opts))
 }
 
 func version() string {

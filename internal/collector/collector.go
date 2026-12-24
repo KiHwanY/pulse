@@ -13,7 +13,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/KiHwanY/pulse/internal/storage"
+	"github.com/KiHwanY/pulse/internal/metric"
 )
 
 const (
@@ -22,7 +22,7 @@ const (
 )
 
 // Sink는 수집한 배치를 받는다. Enqueue는 막히지 않아야 한다.
-type Sink interface{ Enqueue(b storage.Batch) }
+type Sink interface{ Enqueue(b metric.Batch) }
 
 // Options는 Collector의 설정이다. 모든 항목이 필수다.
 type Options struct {
@@ -40,8 +40,8 @@ type Collector struct {
 	goos    string
 	results chan outcome
 	cycle   int
-	samples []storage.Sample // 이번 주기에 모은 값
-	listed  bool             // 이번 주기에 마운트 목록을 읽었다
+	samples []metric.Sample // 이번 주기에 모은 값
+	listed  bool            // 이번 주기에 마운트 목록을 읽었다
 	cpu     cpuRate
 	net     netRate
 	warned  map[string]bool // 한 번만 남기는 경고
@@ -74,7 +74,7 @@ func New(o Options) (*Collector, error) {
 }
 
 func newProbe(name string, run task) *probe {
-	return &probe{run: run, status: ProbeStatus{Name: name, State: storage.StateUnknown}}
+	return &probe{run: run, status: ProbeStatus{Name: name, State: metric.StateUnknown}}
 }
 
 // timedValue는 값과 읽기 직전의 시각이다.
@@ -180,12 +180,12 @@ func (c *Collector) collect(ctx context.Context, now Reading, at time.Time) {
 	}
 	c.markTimeouts(now)
 
-	if !storage.ValidTime(at) {
+	if !metric.ValidTime(at) {
 		c.warnOnce("clock", "clock is not set, samples are not saved")
 		return
 	}
 	if len(c.samples) > 0 {
-		c.Sink.Enqueue(storage.Batch{Host: c.Host, At: at.UTC(), Samples: c.samples})
+		c.Sink.Enqueue(metric.Batch{Host: c.Host, At: at.UTC(), Samples: c.samples})
 	}
 }
 
@@ -249,7 +249,7 @@ func (c *Collector) settle(out outcome, now Reading, reason string) {
 // 못했으면 정상이던 마운트는 unknown이 된다. 이미 실패한 마운트는 그대로 둔다.
 func (c *Collector) markTimeouts(now Reading) {
 	type change struct {
-		before storage.State
+		before metric.State
 		status ProbeStatus
 	}
 	var changes []change
@@ -264,8 +264,8 @@ func (c *Collector) markTimeouts(now Reading) {
 			p.fail(now, c.Interval, reasonTimeout)
 		case p.running:
 			p.status.Reason = reasonStuck
-		case !c.listed && p.status.State == storage.StateUp && !slices.Contains(c.base, p):
-			p.status.State = storage.StateUnknown
+		case !c.listed && p.status.State == metric.StateUp && !slices.Contains(c.base, p):
+			p.status.State = metric.StateUnknown
 			p.status.Reason = ""
 		}
 		changes = append(changes, change{before, p.status})
@@ -277,11 +277,11 @@ func (c *Collector) markTimeouts(now Reading) {
 	}
 }
 
-func (c *Collector) logChange(before storage.State, status ProbeStatus, err error) {
+func (c *Collector) logChange(before metric.State, status ProbeStatus, err error) {
 	switch {
-	case before != storage.StateDown && status.State == storage.StateDown:
+	case before != metric.StateDown && status.State == metric.StateDown:
 		c.Logger.Warn("collector is down", slog.String("name", status.Name), slog.String("reason", status.Reason), slog.Any("error", err))
-	case before == storage.StateDown && status.State == storage.StateUp:
+	case before == metric.StateDown && status.State == metric.StateUp:
 		c.Logger.Info("collector recovered", slog.String("name", status.Name))
 	}
 }
@@ -293,11 +293,11 @@ func (c *Collector) warnOnce(key, message string) {
 	}
 }
 
-func (c *Collector) add(metric, label string, value float64) {
+func (c *Collector) add(name, label string, value float64) {
 	if math.IsNaN(value) || math.IsInf(value, 0) {
 		return
 	}
-	c.samples = append(c.samples, storage.Sample{Metric: metric, Label: label, Value: value})
+	c.samples = append(c.samples, metric.Sample{Metric: name, Label: label, Value: value})
 }
 
 func (c *Collector) useCPU(v timedValue[CPUTimes]) {

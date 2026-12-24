@@ -3,17 +3,14 @@ package notify
 import (
 	"bytes"
 	"context"
-	"crypto/tls"
-	"crypto/x509"
 	"encoding/json"
-	"errors"
 	"io"
-	"net"
 	"net/http"
 	"time"
 
 	"github.com/KiHwanY/pulse/internal/alert"
-	"github.com/KiHwanY/pulse/internal/config"
+	"github.com/KiHwanY/pulse/internal/outbound"
+	"github.com/KiHwanY/pulse/internal/setting"
 )
 
 const (
@@ -28,27 +25,15 @@ const (
 type Telegram struct {
 	client        *http.Client
 	baseURL       string
-	token, chatID config.Secret
+	token, chatID setting.Secret
 }
 
 var _ alert.Sender = (*Telegram)(nil)
 
 // NewTelegram은 baseURL의 Bot API를 부르는 Telegram을 만든다.
-func NewTelegram(baseURL string, token, chatID config.Secret) *Telegram {
-	// GODEBUG=http2debug는 HTTP/2 요청의 경로를 로그로 남긴다. 토큰이 새지
-	// 않도록 HTTP/1만 쓴다.
-	protocols := new(http.Protocols)
-	protocols.SetHTTP1(true)
+func NewTelegram(baseURL string, token, chatID setting.Secret) *Telegram {
 	return &Telegram{
-		client: &http.Client{
-			Transport: &http.Transport{
-				Proxy:           http.ProxyFromEnvironment,
-				Protocols:       protocols,
-				IdleConnTimeout: 30 * time.Second,
-			},
-			// 리다이렉트를 따라가면 Referer에 토큰이 실릴 수 있다.
-			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-		},
+		client:  outbound.NewClient(30 * time.Second),
 		baseURL: baseURL,
 		token:   token,
 		chatID:  chatID,
@@ -91,14 +76,14 @@ func (t *Telegram) Send(ctx context.Context, text string) error {
 
 	res, err := t.client.Do(req)
 	if err != nil {
-		return &alert.SendError{Reason: transportReason(err)}
+		return &alert.SendError{Reason: outbound.Reason(err)}
 	}
 	data, err := io.ReadAll(io.LimitReader(res.Body, maxResponseSize))
 	if closeErr := res.Body.Close(); err == nil {
 		err = closeErr
 	}
 	if err != nil {
-		return &alert.SendError{Reason: transportReason(err), Status: res.StatusCode}
+		return &alert.SendError{Reason: outbound.Reason(err), Status: res.StatusCode}
 	}
 	return classify(res.StatusCode, data)
 }
@@ -130,25 +115,4 @@ func classify(status int, body []byte) error {
 		failure.Reason = alert.ReasonBadResponse
 	}
 	return failure
-}
-
-// transportReason은 에러의 종류만 고른다.
-func transportReason(err error) string {
-	var (
-		dnsErr       *net.DNSError
-		netErr       net.Error
-		certErr      *tls.CertificateVerificationError
-		recordErr    tls.RecordHeaderError
-		authorityErr x509.UnknownAuthorityError
-	)
-	switch {
-	case errors.As(err, &dnsErr):
-		return alert.ReasonDNS
-	case errors.As(err, &certErr), errors.As(err, &recordErr), errors.As(err, &authorityErr), errors.Is(err, http.ErrSchemeMismatch):
-		return alert.ReasonTLS
-	case errors.Is(err, context.DeadlineExceeded), errors.As(err, &netErr) && netErr.Timeout():
-		return alert.ReasonTimeout
-	default:
-		return alert.ReasonNetwork
-	}
 }

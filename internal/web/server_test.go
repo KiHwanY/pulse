@@ -50,7 +50,7 @@ func startServer(t *testing.T, shutdownTimeout time.Duration) *serverFixture {
 	f.stop = cancel
 	t.Cleanup(cancel)
 	go func() {
-		f.done <- Serve(ctx, NewServer("", handler), ln, shutdownTimeout, slog.New(slog.NewTextHandler(f.logs, nil)))
+		f.done <- Serve(ctx, "http", NewServer("", handler), ln, shutdownTimeout, slog.New(slog.NewTextHandler(f.logs, nil)))
 	}()
 	return f
 }
@@ -109,10 +109,8 @@ func TestServeFinishesInFlightRequest(t *testing.T) {
 	if err := f.waitDone(t); err != nil {
 		t.Errorf("Serve: %v", err)
 	}
-	for _, want := range []string{"shutdown started", "http server stopped"} {
-		if !strings.Contains(f.logs.String(), want) {
-			t.Errorf("logs do not contain %q", want)
-		}
+	if !strings.Contains(f.logs.String(), "http server stopped") {
+		t.Errorf("logs do not name the stopped server: %s", f.logs)
 	}
 }
 
@@ -143,8 +141,29 @@ func TestServeReturnsListenerError(t *testing.T) {
 	if err := ln.Close(); err != nil {
 		t.Fatal(err)
 	}
-	err = Serve(t.Context(), NewServer("", http.NotFoundHandler()), ln, time.Second, slog.New(slog.DiscardHandler))
+	err = Serve(t.Context(), "http", NewServer("", http.NotFoundHandler()), ln, time.Second, slog.New(slog.DiscardHandler))
 	if !errors.Is(err, net.ErrClosed) {
 		t.Errorf("Serve = %v, want net.ErrClosed", err)
+	}
+}
+
+// 요청을 보내지 않은 연결이 종료를 늦추지 않아야 한다.
+func TestServeClosesUnusedConnections(t *testing.T) {
+	f := startServer(t, time.Second)
+	var d net.Dialer
+	conn, err := d.DialContext(t.Context(), "tcp", strings.TrimPrefix(f.url, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }() // 서버가 먼저 닫는다
+	response := f.get(t.Context())      // 뒤에 연 연결이 처리되면 앞의 것도 받아들여졌다
+	<-f.entered
+	close(f.release)
+	if r := <-response; r.err != nil {
+		t.Fatal(r.err)
+	}
+	f.stop()
+	if err := f.waitDone(t); err != nil {
+		t.Errorf("Serve: %v", err)
 	}
 }

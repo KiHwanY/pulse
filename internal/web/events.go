@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/KiHwanY/pulse/internal/collector"
+	"github.com/KiHwanY/pulse/internal/hosts"
 )
 
 const (
@@ -30,6 +31,11 @@ func (h *handler) events(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
+	name, err := parseHost(r.URL.RawQuery, h.Status())
+	if err != nil {
+		failPage(w, err)
+		return
+	}
 	select {
 	case h.streams <- struct{}{}:
 		defer func() { <-h.streams }()
@@ -46,12 +52,12 @@ func (h *handler) events(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s := stream{w: w, rc: http.NewResponseController(w)}
-	if err := errors.Join(h.stream(r, &s), s.limitClosing()); err != nil {
+	if err := errors.Join(h.stream(r, name, &s), s.limitClosing()); err != nil {
 		h.Logger.DebugContext(r.Context(), "live connection ended", slog.Any("error", err))
 	}
 }
 
-func (h *handler) stream(r *http.Request, s *stream) error {
+func (h *handler) stream(r *http.Request, name string, s *stream) error {
 	if err := s.send([]byte("retry: 2000\n\n")); err != nil {
 		return err
 	}
@@ -61,10 +67,9 @@ func (h *handler) stream(r *http.Request, s *stream) error {
 	var sent StatusData
 	var sentAt time.Time
 	for {
-		if data := h.Status(); sentAt.IsZero() || statusChanged(sent, data) || time.Since(sentAt) >= streamKeepAlive {
+		if data := h.Status(); sentAt.IsZero() || statusChanged(sent, data, name) || time.Since(sentAt) >= streamKeepAlive {
 			var html bytes.Buffer
-			view := buildStatusView(data, h.Now(), h.startedAt, h.Location, h.Interval)
-			err := statusSection(view).Render(r.Context(), &html) //nolint:contextcheck // templ 컴포넌트는 ctx를 Render에서 받는다
+			err := statusSection(h.statusView(data, name)).Render(r.Context(), &html) //nolint:contextcheck // templ 컴포넌트는 ctx를 Render에서 받는다
 			if err != nil {
 				return fmt.Errorf("render status: %w", err)
 			}
@@ -83,15 +88,21 @@ func (h *handler) stream(r *http.Request, s *stream) error {
 	}
 }
 
-// statusChanged는 바로 보내야 할 변화가 있는지 알려준다.
-func statusChanged(a, b StatusData) bool {
-	return !a.Latest.At.Equal(b.Latest.At) ||
-		!a.Storage.LastSuccess.Equal(b.Storage.LastSuccess) ||
-		a.Storage.State != b.Storage.State || a.Storage.Reason != b.Storage.Reason ||
-		!slices.EqualFunc(a.Collectors, b.Collectors, func(x, y collector.ProbeStatus) bool {
+// statusChanged는 바로 보내야 할 변화가 있는지 알려준다. 값과 저장은 보고 있는
+// 호스트의 것만 본다. 다른 호스트의 새 값까지 보면 호스트 수만큼 자주 보내게 된다.
+func statusChanged(a, b StatusData, name string) bool {
+	x, errX := a.host(name)
+	y, errY := b.host(name)
+	return errX != nil || errY != nil ||
+		!x.Latest.At.Equal(y.Latest.At) || !a.SavedAt[name].Equal(b.SavedAt[name]) ||
+		!slices.EqualFunc(x.Collectors, y.Collectors, func(x, y collector.ProbeStatus) bool {
 			return x.Name == y.Name && x.State == y.State && x.Reason == y.Reason
 		}) ||
-		!slices.Equal(a.Alerts.Active, b.Alerts.Active) || !slices.Equal(a.Alerts.NoValue, b.Alerts.NoValue) ||
+		!slices.EqualFunc(a.Hosts, b.Hosts, func(x, y hosts.Status) bool {
+			return x.State == y.State && x.Conflict == y.Conflict && x.Rejecting() == y.Rejecting()
+		}) ||
+		a.Storage.State != b.Storage.State || a.Storage.Reason != b.Storage.Reason || a.Storage.Delayed != b.Storage.Delayed ||
+		!slices.Equal(a.Alerts.Active, b.Alerts.Active) || !slices.Equal(a.Alerts.Rules[name].NoValue, b.Alerts.Rules[name].NoValue) ||
 		a.Alerts.Delivery != b.Alerts.Delivery
 }
 

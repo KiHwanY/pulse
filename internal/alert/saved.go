@@ -8,7 +8,10 @@ import (
 	"time"
 )
 
-const savedVersion = 1
+// 버전 2에는 호스트가 있다. 호스트가 없는 버전 1은 모두 이 서버의 것으로 읽는다.
+// 버전을 올린 것은 이전 바이너리가 다른 호스트의 경고를 자기 것으로 읽어 잘못된
+// 복구를 보내지 않게 하기 위해서다.
+const savedVersion = 2
 
 // savedState는 재시작해도 이어받을 상태다. 지속 중과 복구 확인 중은 저장하지
 // 않고 처음부터 다시 센다.
@@ -20,6 +23,7 @@ type savedState struct {
 }
 
 type savedTarget struct {
+	Host         string    `json:"host,omitempty"` // 비어 있으면 이 서버
 	Name         string    `json:"name"`
 	Metric       string    `json:"metric,omitempty"`
 	Label        string    `json:"label,omitempty"`
@@ -30,12 +34,14 @@ type savedTarget struct {
 
 func (m *Manager) encode() ([]byte, error) {
 	state := savedState{Version: savedVersion, Active: []savedTarget{}, Outbox: m.outbox, Dropped: m.unreported}
-	for _, k := range m.activeKeys() {
-		t := m.targets[k]
-		state.Active = append(state.Active, savedTarget{
-			Name: k.name, Metric: k.metric, Label: k.label, Condition: t.condition,
-			Since: t.started.UTC(), LastNotified: t.notifiedAt.UTC(),
-		})
+	for _, h := range m.hosts {
+		for _, k := range h.activeKeys() {
+			t := h.targets[k]
+			state.Active = append(state.Active, savedTarget{
+				Host: h.id, Name: k.name, Metric: k.metric, Label: k.label, Condition: t.condition,
+				Since: t.started.UTC(), LastNotified: t.notifiedAt.UTC(),
+			})
+		}
 	}
 	out, err := json.Marshal(state)
 	if err != nil {
@@ -51,36 +57,41 @@ func (m *Manager) restore() {
 		return
 	}
 	var state savedState
-	if err := json.Unmarshal(m.Saved, &state); err != nil || state.Version != savedVersion {
+	if err := json.Unmarshal(m.Saved, &state); err != nil || state.Version < 1 || state.Version > savedVersion {
 		m.Logger.Warn("saved alert state cannot be read, starting empty")
 		return
 	}
 
 	for _, n := range state.Outbox {
-		if _, ok := m.timingFor(n.key()); ok && n.valid() && len(m.outbox) < maxOutbox {
+		_, ok := m.timingFor(m.hostByID(n.Host), n.key())
+		switch {
+		case !ok:
+			m.Logger.Info("unsent alert has no matching rule or host, removed", slog.String("host", clean(n.Host)), slog.String("name", clean(n.Name)))
+		case n.valid() && len(m.outbox) < maxOutbox:
 			m.outbox = append(m.outbox, n)
 		}
 	}
 	wall, mono := m.Read()
 	for _, s := range state.Active {
 		k := key{s.Name, s.Metric, s.Label}
-		tm, ok := m.timingFor(k)
-		if len(m.targets) >= maxTargets {
-			break
-		}
+		h := m.hostByID(s.Host)
+		tm, ok := m.timingFor(h, k)
 		if !ok {
-			m.Logger.Info("saved alert has no matching rule, removed", slog.String("name", clean(s.Name)))
+			m.Logger.Info("saved alert has no matching rule or host, removed", slog.String("host", clean(s.Host)), slog.String("name", clean(s.Name)))
+			continue
+		}
+		if len(h.targets) >= maxTargets {
 			continue
 		}
 		t := &target{timing: tm, condition: s.Condition, started: s.Since, notifiedAt: s.LastNotified}
-		if m.Sender == nil && slices.ContainsFunc(m.outbox, func(n notice) bool { return n.key() == k && n.Kind == eventFiring.kind() }) {
+		if m.Sender == nil && slices.ContainsFunc(m.outbox, func(n notice) bool { return n.Host == s.Host && n.key() == k && n.Kind == eventFiring.kind() }) {
 			t.notifiedAt = time.Time{} // 결국 보내지 못했다. 텔레그램을 설정하면 그때 알린다
 		}
 		// 시계가 뒤로 갔으면 방금 알린 것으로 본다. 아주 오래전이면 뺄셈이 넘치지
 		// 않게 자른다.
 		elapsed := min(max(wall.Sub(s.LastNotified), 0), 2*maxCooldown)
 		t.machine = machine{phase: firing, lastValue: mono, notified: mono - elapsed}
-		m.targets[k] = t
+		h.targets[k] = t
 	}
 	if m.Sender == nil {
 		m.outbox = nil
@@ -93,15 +104,25 @@ func (m *Manager) restore() {
 	}
 }
 
-// timingFor는 대상에 맞는 규칙이 아직 있는지 찾는다.
-func (m *Manager) timingFor(k key) (timing, bool) {
+// timingFor는 대상에 맞는 호스트와 규칙이 아직 있는지 찾는다.
+func (m *Manager) timingFor(h *hostState, k key) (timing, bool) {
+	if h == nil {
+		return timing{}, false
+	}
 	if k.metric == "" {
-		known := k.name == nameCollect || k.name == nameStorage || k.name == nameStall
-		return m.failureTiming(), known
+		switch local := h.id == ""; k.name {
+		case nameCollect, nameStall:
+			return h.failureTiming(failureHold), true
+		case nameStorage:
+			return h.failureTiming(failureHold), local
+		case nameDown:
+			return h.failureTiming(downHold), !local
+		}
+		return timing{}, false
 	}
 	for _, r := range m.Rules {
-		if r.Name == k.name && r.matches(k.metric, k.label) {
-			return m.ruleTiming(r), true
+		if r.Name == k.name && r.appliesTo(h.name) && r.matches(k.metric, k.label) {
+			return h.ruleTiming(r), true
 		}
 	}
 	return timing{}, false

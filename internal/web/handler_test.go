@@ -24,9 +24,7 @@ func testDeps(t *testing.T) Deps {
 		Location: time.FixedZone("KST", 9*60*60),
 		Now:      time.Now,
 		Store:    &fakeStore{},
-		Status:   func() StatusData { return StatusData{} },
-		Host:     "web-1",
-		Interval: 10 * time.Second,
+		Status:   emptyStatus,
 		Done:     t.Context().Done(),
 	}
 }
@@ -142,8 +140,6 @@ func TestNewHandlerRequiresAllDependencies(t *testing.T) {
 		"now":      func(d *Deps) { d.Now = nil },
 		"store":    func(d *Deps) { d.Store = nil },
 		"status":   func(d *Deps) { d.Status = nil },
-		"host":     func(d *Deps) { d.Host = "" },
-		"interval": func(d *Deps) { d.Interval = 0 },
 		"done":     func(d *Deps) { d.Done = nil },
 	}
 	for name, remove := range tests {

@@ -38,7 +38,9 @@ const (
 
 // Rule은 지표 하나의 알림 조건이다.
 type Rule struct {
-	Name, Metric  string
+	Name          string
+	Host          string // 비우면 모든 호스트에 적용한다
+	Metric        string
 	Label         string // 비우면 모든 라벨에 적용하고 라벨마다 상태를 따로 갖는다
 	When          Direction
 	Threshold     float64
@@ -49,13 +51,14 @@ type Rule struct {
 func (r Rule) MarshalJSON() ([]byte, error) {
 	return json.Marshal(struct {
 		Name      string    `json:"name"`
+		Host      string    `json:"host,omitempty"`
 		Metric    string    `json:"metric"`
 		Label     string    `json:"label"`
 		When      Direction `json:"when"`
 		Threshold float64   `json:"threshold"`
 		For       string    `json:"for"`
 		Cooldown  string    `json:"cooldown"`
-	}{r.Name, r.Metric, r.Label, r.When, r.Threshold, r.For.String(), r.Cooldown.String()})
+	}{r.Name, r.Host, r.Metric, r.Label, r.When, r.Threshold, r.For.String(), r.Cooldown.String()})
 }
 
 // DefaultRules는 규칙을 설정하지 않았을 때 쓰는 규칙이다.
@@ -117,6 +120,8 @@ func (r Rule) exceeded(value float64) bool {
 	}
 	return value >= r.Threshold
 }
+
+func (r Rule) appliesTo(host string) bool { return r.Host == "" || r.Host == host }
 
 func (r Rule) matches(metric, label string) bool {
 	return r.Metric == metric && (r.Label == "" || r.Label == label)

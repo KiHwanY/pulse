@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/KiHwanY/pulse/internal/collector"
+	"github.com/KiHwanY/pulse/internal/hosts"
 	"github.com/KiHwanY/pulse/internal/storage"
 )
 
@@ -139,7 +140,8 @@ func TestAPIRejectsBadParameters(t *testing.T) {
 		{"malformed", "query?metric=%zz" + secret, ""},
 		{"long label", "query?metric=m&label=" + strings.Repeat("a", 256), "label"},
 		{"series unknown", "series?x=1", ""},
-		{"status unknown", "status?host=" + secret, ""},
+		{"status unknown", "status?x=" + secret, ""},
+		{"hosts unknown", "hosts?x=" + secret, ""},
 	}
 	h := apiHandler(t, &fakeStore{})
 	for _, tt := range tests {
@@ -239,8 +241,12 @@ func TestStatusAPI(t *testing.T) {
 	when := apiNow()
 	d.Status = func() StatusData {
 		return StatusData{
-			Collectors: []collector.ProbeStatus{{Name: "disk:/b", State: storage.StateDown, LastAttempt: when, ConsecutiveFailures: 1, Reason: "stuck"}},
-			Storage:    storage.WriterStatus{State: storage.StateUp, LastSuccess: when, Queued: 1, Dropped: 2, Stats: storage.Stats{FileBytes: 3, Series: 4}},
+			Hosts: []hosts.Status{
+				{Name: "web-1", Local: true, Interval: 10 * time.Second, State: storage.StateUp,
+					Collectors: []collector.ProbeStatus{{Name: "disk:/b", State: storage.StateDown, LastAttempt: when, ConsecutiveFailures: 1, Reason: "stuck"}}},
+				{Name: "web-2", Interval: time.Minute, State: storage.StateDown, LastSeen: when, Skew: -1600 * time.Millisecond, Conflict: true},
+			},
+			Storage: storage.WriterStatus{State: storage.StateUp, LastSuccess: when, Queued: 1, Dropped: 2, Stats: storage.Stats{FileBytes: 3, Series: 4}},
 		}
 	}
 	h, err := NewHandler(d)
@@ -253,6 +259,43 @@ func TestStatusAPI(t *testing.T) {
 		`"consecutive_failures":0,"reason":"","queued_batches":1,"dropped_batches":2,"file_bytes":3,"series":4}}`
 	if body != want {
 		t.Errorf("got  %s\nwant %s", body, want)
+	}
+	if _, body := serveRequest(t, h, "GET", "/api/v1/status?host=web-2"); !strings.HasPrefix(body, `{"host":"web-2","interval_seconds":60,"collectors":[],"storage":{"state":"up"`) {
+		t.Errorf("web-2 = %s", body)
+	}
+	if res, body := serveRequest(t, h, "GET", "/api/v1/status?host=SECRET"); res.Code != 404 || !strings.Contains(body, "host_not_found") || strings.Contains(body, "SECRET") {
+		t.Errorf("unknown host: %d %s", res.Code, body)
+	}
+
+	_, body = serveRequest(t, h, "GET", "/api/v1/hosts")
+	want = `{"hosts":[{"name":"web-1","local":true,"state":"up","interval_seconds":10,"last_seen":null,"clock_skew_seconds":0,"name_conflict":false},` +
+		`{"name":"web-2","local":false,"state":"down","interval_seconds":60,"last_seen":"2026-01-10T05:00:30Z","clock_skew_seconds":-2,"name_conflict":true}]}`
+	if body != want {
+		t.Errorf("got  %s\nwant %s", body, want)
+	}
+}
+
+// 이 서버의 주기로 나누면 주기가 긴 호스트는 점 사이가 모두 비어 보인다.
+func TestAPIQueryUsesTheHostsInterval(t *testing.T) {
+	d := testDeps(t)
+	store := &fakeStore{}
+	d.Now, d.Store, d.Status = apiNow, store, hostsStatus // web-2의 주기는 60초다
+	h, err := NewHandler(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tt := range []struct {
+		query  string
+		status int
+		step   time.Duration
+	}{
+		{"&host=web-2", 200, time.Minute}, {"&host=web-2&step=60s", 200, time.Minute}, {"&host=web-2&step=10s", 400, 0},
+		{"", 200, 10 * time.Second}, {"&host=removed", 200, 10 * time.Second},
+	} {
+		store.query = storage.Query{}
+		if res, body := serveRequest(t, h, "GET", "/api/v1/query?metric=mem.used_percent"+tt.query); res.Code != tt.status || store.query.Step != tt.step {
+			t.Errorf("%s: status %d, step %s: %s", tt.query, res.Code, store.query.Step, body)
+		}
 	}
 }
 

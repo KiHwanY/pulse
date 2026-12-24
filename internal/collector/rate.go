@@ -3,7 +3,7 @@ package collector
 import (
 	"time"
 
-	"github.com/KiHwanY/pulse/internal/storage"
+	"github.com/KiHwanY/pulse/internal/metric"
 )
 
 // Reading은 값을 읽은 시각이다.
@@ -44,7 +44,7 @@ type netRate struct {
 	counters map[string]NetCounter
 }
 
-func (r *netRate) next(at Reading, counters []NetCounter, interval time.Duration) []storage.Sample {
+func (r *netRate) next(at Reading, counters []NetCounter, interval time.Duration) []metric.Sample {
 	prev := *r
 	*r = netRate{at, make(map[string]NetCounter, len(counters))}
 	for _, c := range counters {
@@ -55,7 +55,7 @@ func (r *netRate) next(at Reading, counters []NetCounter, interval time.Duration
 	}
 
 	seconds := (at.Mono - prev.at.Mono).Seconds()
-	var samples []storage.Sample
+	var samples []metric.Sample
 	for _, c := range counters {
 		before, seen := prev.counters[c.Name]
 		// 새 인터페이스이거나 카운터가 초기화됐으면 이번 값은 기준으로만 쓴다.
@@ -63,8 +63,8 @@ func (r *netRate) next(at Reading, counters []NetCounter, interval time.Duration
 			continue
 		}
 		samples = append(samples,
-			storage.Sample{Metric: MetricNetReceive, Label: c.Name, Value: float64(c.Received-before.Received) / seconds},
-			storage.Sample{Metric: MetricNetTransmit, Label: c.Name, Value: float64(c.Transmit-before.Transmit) / seconds},
+			metric.Sample{Metric: MetricNetReceive, Label: c.Name, Value: float64(c.Received-before.Received) / seconds},
+			metric.Sample{Metric: MetricNetTransmit, Label: c.Name, Value: float64(c.Transmit-before.Transmit) / seconds},
 		)
 	}
 	return samples
