@@ -7,7 +7,7 @@
 | 6a (외부 접속), AC1 ~ AC12 | **통과** (macOS, 루프백, 가짜 Docker·텔레그램) |
 | 6a, AC13 [브라우저] | **일부 확인** (Chromium 기반 내장 브라우저). 비밀번호 창과 Safari는 미확인 |
 | 6b (배포), AC1 재실행·AC14·AC15 | **통과** (macOS). 아래 "6b (배포)" |
-| 6b, AC16 ~ AC19 | **미검증** (push 뒤 GitHub Actions에서 확인). 6b 완료 표시는 이 항목이 통과한 뒤 |
+| 6b, AC16 ~ AC19 | **통과** (Ubuntu 24.04 amd64·arm64, 커밋 `ba68da8`). 아래 "6b Linux 검증" |
 
 ## 6a (외부 접속)
 
@@ -132,7 +132,7 @@ CPU 1% 미만이고, 메모리는 5단계 AC23의 기준(서버 60 MB, 에이전
 - 일시: 2026-12-24 23:19 ~ 23:43 KST
 - 환경: macOS 26.6, arm64, Go 1.27.5 darwin/arm64, golangci-lint 2.16.0. Linux 실행 환경은 없었고 `shellcheck` 는 설치돼 있지 않았다.
 - 대상: `main` 브랜치, HEAD `e1b7a51` 위의 **커밋하지 않은 작업 트리**. 추적·미추적 파일 149개(git 무시 대상 제외)를 저장소 밖에 복사해 검사·빌드·실행했다.
-- 종합 판정: **통과** (macOS에서 확인할 수 있는 AC1, AC14, AC15). 실패 항목 없음. AC16 ~ AC19는 미검증이다.
+- 종합 판정: **통과** (macOS에서 확인할 수 있는 AC1, AC14, AC15). 실패 항목 없음. AC16 ~ AC19는 이 검증 뒤 GitHub Actions에서 통과했다("6b Linux 검증").
 
 `<임시>` 는 저장소 밖의 임시 폴더다. 사용자의 Docker에는 요청을 보내지 않았고(`docker`, `make image` 를 실행하지 않음) 실제 텔레그램 API도 호출하지 않았다. Docker는 `dockermock`, 텔레그램은 `telegrammock` 만 썼다.
 
@@ -141,10 +141,10 @@ CPU 1% 미만이고, 메모리는 5단계 AC23의 기준(서버 60 MB, 에이전
 | AC1 (6b 재실행) | 통과 | `make lint`: `0 issues.`, 코드 0. `make test`(`-race`): 코드 0, 테스트가 있는 패키지 16개 모두 `ok`, `DATA RACE` 0건. `make generate-check`: 코드 0, `updates=0`. `CGO_ENABLED=0 GOOS=linux` amd64·arm64의 두 바이너리 코드 0, 정적 링크 ELF. `git diff HEAD -- go.mod go.sum` 없음. `go list -deps` 에서 `ingest` 와 `web` 사이의 의존은 양쪽 모두 0건 |
 | AC14 배포물 | 통과 | 아래 "AC14" |
 | AC15 파일 검사 | 통과 | 아래 "AC15" |
-| AC16 기본 (Linux) | 미검증 (push 뒤 GitHub Actions에서 확인) | |
-| AC17 유닛 | 미검증 (push 뒤 GitHub Actions에서 확인) | `systemd-analyze` 가 없다 |
-| AC18 재시작 | 미검증 (push 뒤 GitHub Actions에서 확인) | |
-| AC19 이미지·Docker | 미검증 (push 뒤 GitHub Actions에서 확인) | 이미지를 만들지 않았다. `.dockerignore` 의 실제 동작도 미확인 |
+| AC16 기본 (Linux) | macOS에서는 미검증. Linux에서 통과 | |
+| AC17 유닛 | macOS에서는 미검증. Linux에서 통과 | `systemd-analyze` 가 없다 |
+| AC18 재시작 | macOS에서는 미검증. Linux에서 통과 | |
+| AC19 이미지·Docker | macOS에서는 미검증. Linux에서 통과 | 이미지를 만들지 않았다. `.dockerignore` 의 실제 동작도 미확인 |
 
 ### AC14
 
@@ -223,3 +223,16 @@ CPU 1% 미만이고, 메모리는 5단계 AC23의 기준(서버 60 MB, 에이전
 - QA가 띄운 프로세스는 모두 PID로 종료했다. 끝에 임시 폴더의 실행 파일이나 스크립트로 남은 프로세스가 없고 18080 ~ 18099에 리슨이 없다. 이름 기반 일괄 종료는 쓰지 않았다.
 - 시작할 때 18080·18081에는 QA가 띄우지 않은 `pulse-server` 가, 8081에는 다른 프로그램이 리슨 중이어서 건드리지 않고 다른 포트를 썼다.
 - 검증 전후로 저장소의 149개 파일의 SHA-256과 `git status` 가 같았다(이 보고서를 쓰기 전 비교). 저장소에는 커밋·태그를 만들지 않았다.
+
+### 6b Linux 검증
+
+2026-12-24, 커밋 `ba68da8`(태그 `v0.6.0`), [GitHub Actions 실행](https://github.com/KiHwanY/pulse/actions/runs/51607350466). `ubuntu-24.04` 와 `ubuntu-24.04-arm` 에서 모든 단계가 첫 실행에 통과했다. 메인 세션이 실행 기록을 확인해 적었다.
+
+| 기준 | 결과 | 근거 |
+| --- | --- | --- |
+| AC16 | 통과 | `make generate-check`, `make lint`, `make test`, `make image`(`dist` 포함), `shellcheck` 모두 성공 |
+| AC17 | 통과 | `smoke.sh` 의 "유닛 설치", "수집과 저장". 디스크 사용률은 Pulse 42.2 %와 df 43 %(amd64), 27.1 %와 28 %(arm64). 시작 직후 메모리는 서버 6.1 ~ 6.4 MB, 에이전트 3.8 ~ 4.0 MB |
+| AC18 | 통과 | "재시작". 강제 종료 뒤 고정한 기간의 점이 그대로이고, 틀린 설정을 고치면 살아나며, 종료 코드는 0 |
+| AC19 | 통과 | "이미지", "Docker 수집". `/host` 사용률이 위와 같고, 실행 중인 컨테이너의 메모리 값을 읽음 |
+
+남은 미검증: Ubuntu 24.04 이외의 배포판, 실제 도메인과 리버스 프록시, 실제 텔레그램 발송, 며칠 이상의 연속 실행.
